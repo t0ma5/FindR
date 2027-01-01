@@ -135,7 +135,7 @@ read, and a journal that has wrapped after a long time off (then read the volume
 | Rename | Selects the name without the extension. Undo is offered for 5 seconds |
 | Delete | To the recycle bin. Asks first for several items |
 | Exclude list | Empty. What is on it is left out before anything is stored |
-| File lists (.efu) | None. Added lists are read and watched, and their files are marked as offline |
+| File lists (.findr, .efu) | None. Added lists are read and watched, and their files are marked as offline |
 | USB, network and encrypted drives | None. Added ones get a normal folder scan and change watching |
 | Nightly re-read of added folders | Off. When on, at 3:00. For drives that don't tell when files change |
 
@@ -175,7 +175,8 @@ exact. Names with accents get a second, plain copy in the index. Milestone 0 cou
 ## Saving results
 
 "Save results" in the menu, or Ctrl+S, writes all results in the order shown, or only the selected ones when several are
-selected: TXT (paths), CSV (name, path, size, date), HTML (a plain page) and EFU, the file list format of Everything.
+selected: TXT (paths), CSV (name, path, size, date), HTML (a plain page) and FINDR, FindR's own file list. Its columns are those of
+Everything's EFU, which can be added too.
 A file is written only when asked for.
 
 - CSV uses the list separator of the system and marks itself as UTF-8. Otherwise Excel puts it all in one column in many

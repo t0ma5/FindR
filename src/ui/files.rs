@@ -1,4 +1,4 @@
-//! Renaming, deleting and saving results, and the boxes of Windows for choosing a file or folder.
+//! Renaming, deleting and saving results.
 
 use super::page::{Question, Undo};
 use super::*;
@@ -279,16 +279,14 @@ impl App {
         std::io::Write::flush(&mut out)
     }
 
-    // ---- boxes of Windows ----
+    // ---- the box of Windows for saving ----
 
-    fn file_box(&self, save: bool, filter: &str, title: &str) -> Option<(String, usize)> {
+    fn save_box(&self, filter: &str, title: &str) -> Option<(String, usize)> {
         let filter: Vec<u16> = filter.split('|').flat_map(wide).chain([0]).collect();
         let title = wide(title);
         let mut file = vec![0u16; 4096];
-        if save {
-            let first = utf16(text::SAVE_NAME);
-            file[..first.len()].copy_from_slice(&first);
-        }
+        let first = utf16(text::SAVE_NAME);
+        file[..first.len()].copy_from_slice(&first);
         let ending = wide("txt");
         let mut o: OpenFileName = unsafe { std::mem::zeroed() };
         o.size = std::mem::size_of::<OpenFileName>() as u32;
@@ -298,18 +296,16 @@ impl App {
         o.file = file.as_mut_ptr();
         o.file_max = file.len() as u32;
         o.title = title.as_ptr();
-        // explorer style, folder must be there, keep the current folder, no "read only"
-        o.flags = 0x8_0000 | 0x800 | 8 | 4 | if save { 2 } else { 0x1000 };
-        if save {
-            o.ending = ending.as_ptr();
-        }
-        let ok = unsafe { if save { GetSaveFileNameW(&mut o) } else { GetOpenFileNameW(&mut o) } };
+        // explorer style, folder must be there, keep the current folder, no "read only", ask before overwriting
+        o.flags = 0x8_0000 | 0x800 | 8 | 4 | 2;
+        o.ending = ending.as_ptr();
+        let ok = unsafe { GetSaveFileNameW(&mut o) };
         let n = file.iter().position(|&c| c == 0)?;
         (ok != 0).then(|| (String::from_utf16_lossy(&file[..n]), o.filter_index as usize))
     }
 
     fn choose_save(&self) -> Option<(String, Kind)> {
-        let (p, i) = self.file_box(true, text::SAVE_KINDS, text::SAVE_RESULTS)?;
+        let (p, i) = self.save_box(text::SAVE_KINDS, text::SAVE_RESULTS)?;
         let kind = Kind::ALL.get(i.wrapping_sub(1)).map_or(Kind::Txt, |k| k.0);
         // "x.txt" can be what Windows added by itself while another kind was chosen
         match (p.strip_suffix(".txt"), kind) {
@@ -323,36 +319,6 @@ impl App {
                 Some((p, k))
             }
             _ => Some((p, kind)),
-        }
-    }
-
-    pub fn choose_list(&self) -> Option<String> {
-        self.file_box(false, text::settings::LIST_KINDS, text::settings::ADD_LIST).map(|r| r.0)
-    }
-
-    pub fn choose_folder(&self, title: &str) -> Option<String> {
-        let title = wide(title);
-        let mut name = [0u16; 260];
-        let b = BrowseInfo {
-            owner: self.window.get(),
-            root: null_mut(),
-            name: name.as_mut_ptr(),
-            title: title.as_ptr(),
-            flags: 1 | 0x10 | 0x40, // real folders, a field to type in, can be resized
-            callback: null(),
-            l: 0,
-            image: 0,
-        };
-        unsafe {
-            let id = SHBrowseForFolderW(&b);
-            if id.is_null() {
-                return None;
-            }
-            let mut path = [0u16; 1024];
-            let ok = SHGetPathFromIDListEx(id, path.as_mut_ptr(), 1024, 0);
-            CoTaskMemFree(id);
-            let n = path.iter().position(|&c| c == 0)?;
-            (ok != 0 && n > 0).then(|| String::from_utf16_lossy(&path[..n]))
         }
     }
 }

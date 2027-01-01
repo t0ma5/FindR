@@ -1,5 +1,6 @@
 //! The settings page, the question box, and the places that are searched.
 
+use super::pick::For;
 use super::*;
 use findr_core::client::{watch, Place};
 use findr_core::settings::Settings;
@@ -8,6 +9,8 @@ use findr_core::settings::Settings;
 pub enum Page {
     Search,
     Settings,
+    /// Choosing a folder, for the settings.
+    Pick,
     Ask,
 }
 
@@ -27,6 +30,9 @@ pub enum Act {
     File,
     Updates,
     Source,
+    /// While choosing: to the folder above, or a line of the list. True: it can be chosen.
+    Up(bool),
+    Pick(usize, bool),
 }
 
 pub struct Line {
@@ -38,6 +44,19 @@ pub struct Line {
 }
 
 impl Line {
+    pub fn pick(name: &str, note: &str, act: Act) -> Line {
+        Line { name: name.to_string(), note: note.to_string(), act, on: None }
+    }
+
+    /// The word at its right.
+    fn word(&self) -> &'static str {
+        match self.act {
+            Act::RemoveExclude(_) | Act::RemoveFolder(_) | Act::RemoveList(_) => text::settings::REMOVE,
+            Act::Up(true) | Act::Pick(_, true) => text::pick::CHOOSE,
+            _ => "",
+        }
+    }
+
     pub fn act(&self) -> Act {
         self.act
     }
@@ -188,6 +207,7 @@ impl App {
             SetFocus(match self.page.get() {
                 Page::Search => self.edit.get(),
                 Page::Settings => self.lines_list.get(),
+                Page::Pick => self.pick_field.get(),
                 Page::Ask => self.window.get(),
             })
         };
@@ -270,7 +290,7 @@ impl App {
         let old = self.settings.borrow().clone();
         let mut new = old.clone();
         let removed = match act {
-            Act::Nothing => return,
+            Act::Nothing | Act::Up(_) | Act::Pick(..) => return,
             Act::Shortcut => return self.start_capture(),
             Act::Autostart => {
                 if setup::start_with_windows(!setup::starts_with_windows()).is_err() {
@@ -286,25 +306,9 @@ impl App {
             Act::RemoveExclude(i) => new.exclude.remove(i),
             Act::RemoveFolder(i) => new.folders.remove(i),
             Act::RemoveList(i) => new.lists.remove(i),
-            Act::AddExclude => {
-                let Some(p) = self.choose_folder(text::settings::CHOOSE_EXCLUDE) else { return };
-                if p.trim_end_matches('\\').len() < 3 {
-                    return self.say(text::WHOLE_DRIVE);
-                }
-                return self.add(new, |s| &mut s.exclude, p);
-            }
-            Act::AddFolder => {
-                let Some(p) = self.choose_folder(text::settings::CHOOSE_FOLDER) else { return };
-                let p = p.trim_end_matches('\\').to_string();
-                if sys::ntfs_drives().iter().any(|d| p.get(..2).is_some_and(|q| q.eq_ignore_ascii_case(d))) {
-                    return self.say(text::ALREADY);
-                }
-                return self.add(new, |s| &mut s.folders, p);
-            }
-            Act::AddList => {
-                let Some(p) = self.choose_list() else { return };
-                return self.add(new, |s| &mut s.lists, p);
-            }
+            Act::AddExclude => return self.start_pick(For::Exclude),
+            Act::AddFolder => return self.start_pick(For::Folder),
+            Act::AddList => return self.start_pick(For::List),
             Act::File => {
                 if settings::save(&old).is_err() {
                     return self.say(text::NOT_SAVED);
@@ -317,6 +321,34 @@ impl App {
         if self.change(new) {
             self.say(text::removed(&removed));
             *self.undo.borrow_mut() = Some(Undo::Settings(Box::new(old)));
+        }
+    }
+
+    /// Marks "Leave out a folder" or its like, so that the page is where it was.
+    pub fn show_add_line(&self, what: For) {
+        let act = match what {
+            For::Exclude => Act::AddExclude,
+            For::Folder => Act::AddFolder,
+            For::List => Act::AddList,
+        };
+        let Some(row) = self.lines.borrow().iter().position(|l| l.act == act) else { return };
+        let l = self.lines_list.get();
+        self.select_in(l, -1, false);
+        self.select_in(l, row as isize, true);
+        unsafe { SendMessageW(l, 0x1013, row, 0) };
+    }
+
+    pub fn add_picked(&self, what: For, path: String) {
+        let s = self.settings.borrow().clone();
+        match what {
+            For::Exclude => self.add(s, |s| &mut s.exclude, path),
+            For::List => self.add(s, |s| &mut s.lists, path),
+            For::Folder => {
+                if sys::ntfs_drives().iter().any(|d| path.get(..2).is_some_and(|q| q.eq_ignore_ascii_case(d))) {
+                    return self.say(text::ALREADY);
+                }
+                self.add(s, |s| &mut s.folders, path)
+            }
         }
     }
 
@@ -360,8 +392,7 @@ impl App {
             let state = match (l.on, l.act) {
                 (Some(true), _) => text::settings::ON,
                 (Some(false), _) => text::settings::OFF,
-                (_, Act::RemoveExclude(_) | Act::RemoveFolder(_) | Act::RemoveList(_)) => text::settings::REMOVE,
-                _ => "",
+                _ => l.word(),
             };
             [l.name.as_str(), &l.note, state].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(", ")
         })
@@ -376,6 +407,11 @@ impl App {
         let pen = Pen { dc };
         unsafe { SetBkMode(dc, 1) };
         let (left, mut right) = (r.left + dp(SIDE), r.right - dp(SIDE));
+        if l.act == Act::Nothing && self.page.get() == Page::Pick {
+            self.fill(dc, r.left, r.top, r.right, r.bottom, 0);
+            pen.plain(&l.name, f.name, QUIET, Rect { left, top: r.top, right, bottom: r.bottom });
+            return;
+        }
         if l.act == Act::Nothing {
             self.fill(dc, r.left, r.top, r.right, r.bottom, 0);
             pen.label(&l.name, f.label, QUIET, dp(1), left, r.bottom - dp(24), r.bottom - dp(4));
@@ -397,8 +433,8 @@ impl App {
             let kx = if on { x + w - gap - k } else { x + gap };
             self.fill(dc, kx, y + (h - k) / 2, kx + k, y + (h - k) / 2 + k, border);
             right = x - dp(16);
-        } else if matches!(l.act, Act::RemoveExclude(_) | Act::RemoveFolder(_) | Act::RemoveList(_)) {
-            let s = text::settings::REMOVE;
+        } else if !l.word().is_empty() {
+            let s = l.word();
             let w = pen.label_width(s, f.button, dp(1));
             pen.label(s, f.button, QUIET, dp(1), right - w, r.top, r.bottom);
             right -= w + dp(16);

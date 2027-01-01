@@ -56,11 +56,23 @@ pub const SAVE_ANYWAY: &str = "Save these names?";
 pub const SAVE_NAME: &str = "FindR results";
 /// In the order of `save::Kind::ALL`.
 pub const SAVE_KINDS: &str =
-    "Text, paths only (*.txt)|*.txt|Table for Excel (*.csv)|*.csv|Web page (*.html)|*.html|File list (*.efu)|*.efu";
+    "Text, paths only (*.txt)|*.txt|Table for Excel (*.csv)|*.csv|Web page (*.html)|*.html|FindR list (*.findr)|*.findr";
 pub const ALREADY: &str = "This is already searched or on the list";
 pub const NOT_CONNECTED: &str = "Not connected";
 pub const READING_IT: &str = "Being read";
 pub const TOO_MANY: &str = "too many places, 15 is the most";
+
+pub mod pick {
+    pub const EXCLUDE: &str = "Name or path of a folder to leave out";
+    pub const FOLDER: &str = "Path of a folder, or choose a drive";
+    pub const LIST: &str = "Name or path of a file list";
+    pub const UP: &str = "You are here. Press to go one level up";
+    pub const CHOOSE: &str = "Choose";
+    pub const NOT_OPENED: &str = "This folder can't be opened";
+    pub const NO_DRIVES: &str = "No other drives are connected. For a network folder type its path, like \\\\server\\folder";
+    pub const HINT: &str = "Enter opens a folder, Ctrl+Enter chooses it";
+    pub const HINT_LIST: &str = "Enter chooses a list or opens a folder";
+}
 
 pub mod filters {
     pub const KIND: &str = "Kind";
@@ -100,17 +112,14 @@ pub mod settings {
     pub const LEFT_OUT: &str = "Left out";
     pub const ADD_EXCLUDE: &str = "Leave out a folder";
     pub const ADD_EXCLUDE_NOTE: &str = "It is not found, with everything in it. Saves memory, too";
-    pub const CHOOSE_EXCLUDE: &str = "Which folder should not be found?";
     pub const PLACES: &str = "More places";
     pub const ADD_FOLDER: &str = "Add a folder or drive";
     pub const ADD_FOLDER_NOTE: &str = "On USB, network or encrypted drives. Built-in NTFS drives are searched anyway";
-    pub const CHOOSE_FOLDER: &str = "Which folder or drive should be searched, too?";
     pub const DAILY: &str = "Read them again every night";
     pub const DAILY_NOTE: &str = "At 3:00. For drives that don't tell when files change";
     pub const LISTS: &str = "File lists";
     pub const ADD_LIST: &str = "Add a file list";
-    pub const ADD_LIST_NOTE: &str = "An .efu file from Everything or FindR, for drives that are not connected";
-    pub const LIST_KINDS: &str = "File list (*.efu)|*.efu";
+    pub const ADD_LIST_NOTE: &str = "A .findr list, or .efu from Everything. For drives that are not connected";
     pub const MORE: &str = "By hand";
     pub const FILE: &str = "Open settings file";
     pub const FILE_NOTE: &str = "What you change in it counts when this page is opened again";

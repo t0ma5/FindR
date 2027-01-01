@@ -506,6 +506,12 @@ pub fn decompose(src: &[u16], dst: &mut Vec<u16>) {
     }
 }
 
+/// Every drive letter that is in use, like "E:".
+pub fn all_drives() -> Vec<String> {
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u8).filter(|i| mask >> i & 1 != 0).map(|i| format!("{}:", (b'A' + i) as char)).collect()
+}
+
 /// Built-in NTFS drives, like "C:".
 pub fn ntfs_drives() -> Vec<String> {
     const FIXED: u32 = 3;

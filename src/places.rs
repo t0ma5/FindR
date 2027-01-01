@@ -1,4 +1,4 @@
-//! Places the service can't read: folders on USB, network and encrypted drives, and file lists (.efu).
+//! Places the service can't read: folders on USB, network and encrypted drives, and file lists (.findr, and .efu from Everything).
 //!
 //! Folders are walked with the rights of the user and watched with what Windows offers for it. Nothing about them is
 //! written to the disk, and when a drive goes away its names are dropped.

@@ -9,6 +9,7 @@ mod files;
 mod filters;
 mod inside;
 mod page;
+mod pick;
 mod text;
 
 use ffi::*;
@@ -45,11 +46,13 @@ const WM_TOOK: u32 = 0x8003;
 const WM_FOUND: u32 = 0x8004;
 /// Installing is over; 0 when it went well.
 const WM_INSTALLED: u32 = 0x8005;
+const WM_LISTED: u32 = 0x8006;
 
 const TIMER_REFRESH: usize = 1;
 const TIMER_NOTE: usize = 2;
 const TIMER_DRIVES: usize = 7;
 const TIMER_INSIDE: usize = 8;
+const TIMER_PICK: usize = 9;
 
 // heights and widths for 96 dpi
 const TOP: i32 = 60;
@@ -120,6 +123,12 @@ struct App {
     held: Cell<bool>,
     inside: Inside,
     filters: Cell<[Rect; 4]>,
+    pick: RefCell<Option<pick::Pick>>,
+    pick_field: Cell<H>,
+    /// Some while the folders for the newest words are on their way, with the Enter that waits for them.
+    pick_late: Cell<Option<Option<bool>>>,
+    pick_proc: Cell<Option<Proc>>,
+    listed: Arc<Mutex<Vec<pick::Listing>>>,
     /// Only here to offer the update.
     offers: Cell<bool>,
     installing: Cell<bool>,
@@ -173,6 +182,11 @@ thread_local! {
         held: Cell::new(false),
         inside: Inside::new(),
         filters: Cell::default(),
+        pick: RefCell::default(),
+        pick_field: Cell::new(null_mut()),
+        pick_late: Cell::default(),
+        pick_proc: Cell::new(None),
+        listed: Arc::default(),
         offers: Cell::new(false),
         installing: Cell::new(false),
         hand_over: Cell::new(false),
@@ -374,6 +388,7 @@ impl App {
             }
             SendMessageW(self.edit.get(), 0x30, new.search as usize, 1);
             SendMessageW(self.inside.field.get(), 0x30, new.search as usize, 1);
+            SendMessageW(self.pick_field.get(), 0x30, new.search as usize, 1);
         }
     }
 
@@ -417,7 +432,13 @@ impl App {
             show(self.edit.get(), page == Page::Search);
             show(self.inside.field.get(), page == Page::Search && self.inside.documents.get());
             show(self.list.get(), page == Page::Search && rows > 0);
-            show(l, page == Page::Settings);
+            show(l, matches!(page, Page::Settings | Page::Pick));
+            let y = (self.dp(TOP) - self.dp(24)) / 2;
+            SetWindowPos(
+                self.pick_field.get(), null_mut(), left, y, r.right - left - self.dp(SIDE), self.dp(24),
+                NO_ZORDER_NO_ACTIVATE,
+            );
+            show(self.pick_field.get(), page == Page::Pick);
             InvalidateRect(self.window.get(), null(), 0);
         }
         self.fit_column();
@@ -1069,11 +1090,15 @@ impl App {
         self.fill(dc, 0, 0, r.right, r.bottom, 0);
         let page = self.page.get();
         if page != Page::Search {
-            if page == Page::Settings {
+            if page != Page::Ask {
                 let arrow = Rect { left: dp(SIDE), top: 0, right: dp(SIDE + 24), bottom: dp(TOP) };
                 pen.plain("\u{2190}", f.search, FORE, arrow);
-                let space = self.dpi.get() * 21 / 960; // 0.15 of the letter height
-                pen.label(text::SETTINGS, f.title, FORE, space, dp(SIDE + 24 + 16), 0, dp(TOP));
+                if page == Page::Pick {
+                    self.paint_pick(&pen, &f, r);
+                } else {
+                    let space = self.dpi.get() * 21 / 960; // 0.15 of the letter height
+                    pen.label(text::SETTINGS, f.title, FORE, space, dp(SIDE + 24 + 16), 0, dp(TOP));
+                }
                 self.fill(dc, 0, dp(TOP), r.right, dp(TOP) + 1, 3);
             } else {
                 self.paint_question(&pen, &f, r);
@@ -1397,6 +1422,9 @@ impl App {
             return Some(0);
         }
         let row = unsafe { SendMessageW(self.lines_list.get(), 0x100C, usize::MAX, 2) };
+        if self.page.get() == Page::Pick {
+            return self.pick_list_key(m, w, row);
+        }
         let can_go = matches!(
             self.lines.borrow().get(row as usize).map(|l| l.act()),
             Some(Act::RemoveExclude(_) | Act::RemoveFolder(_) | Act::RemoveList(_))
@@ -1434,6 +1462,7 @@ impl App {
             self.edit_proc.set(Some(std::mem::transmute::<isize, Proc>(p)));
 
             self.make_field(w, instance);
+            self.make_pick_field(w, instance);
 
             // report, virtual, no header, drawn by us, selection always shown
             const LIST: u32 = 0x4000_0000 | 1 | 0x1000 | 0x4000 | 0x400 | 8;
@@ -1475,7 +1504,7 @@ impl App {
             _ if p.y < self.dp(TOP) => match self.page.get() {
                 // empty space moves the window
                 Page::Search if p.x < r.right - self.dp(MENU) => 2,
-                Page::Settings if p.x >= self.dp(SIDE + 24 + 16) => 2,
+                Page::Settings | Page::Pick if p.x >= self.dp(SIDE + 24 + 16) => 2,
                 Page::Ask => 2,
                 _ => 1,
             },
@@ -1487,9 +1516,13 @@ impl App {
         let r = self.client();
         if inside(&self.undo_button.get(), x, y) {
             self.undo();
-        } else if self.page.get() == Page::Settings {
+        } else if matches!(self.page.get(), Page::Settings | Page::Pick) {
             if y < self.dp(TOP) && x < self.dp(SIDE + 24 + 16) {
-                self.go(Page::Search);
+                if self.page.get() == Page::Pick {
+                    self.leave_pick();
+                } else {
+                    self.go(Page::Search);
+                }
             }
         } else if self.page.get() == Page::Ask {
             let b = self.ask_buttons.get();
@@ -1519,6 +1552,32 @@ impl App {
         self.focus();
     }
 
+    /// Windows draws a line at the end of the column, below the rows. It doesn't belong there.
+    fn line_beside(&self, l: isize) -> Option<isize> {
+        // SAFETY: this code always comes with this structure
+        let d = unsafe { &*(l as *const NotifyDraw) };
+        if d.head.hwnd != self.list.get() && d.head.hwnd != self.lines_list.get() {
+            return None;
+        }
+        match d.stage {
+            1 => Some(0x10), // tell me when all is drawn
+            2 => {
+                let mut r = Rect::default();
+                let rows = unsafe {
+                    GetClientRect(d.head.hwnd, &mut r);
+                    SendMessageW(d.head.hwnd, 0x1004, 0, 0) - SendMessageW(d.head.hwnd, 0x1027, 0, 0)
+                };
+                let each = if d.head.hwnd == self.list.get() { self.dp(ROW) as u32 } else { self.line_height() };
+                let end = (rows as i32).saturating_mul(each as i32);
+                if end < r.bottom {
+                    self.fill(d.dc, r.right - self.dp(2), end, r.right, r.bottom, 0);
+                }
+                Some(0)
+            }
+            _ => Some(0),
+        }
+    }
+
     fn notify(&self, l: isize) {
         // SAFETY: Windows gives a pointer to the structure that belongs to the code
         unsafe {
@@ -1536,7 +1595,14 @@ impl App {
                     }
                     -2 => {
                         let row = (*(l as *const NotifyItem)).item;
-                        self.press_line(row as isize);
+                        if self.page.get() == Page::Pick {
+                            let mut r = Rect::default();
+                            GetClientRect(n.hwnd, &mut r);
+                            let x = (*(l as *const NotifyItem)).at.x;
+                            self.press_pick(row as isize, x >= r.right - self.take_width());
+                        } else {
+                            self.press_line(row as isize);
+                        }
                     }
                     _ => {}
                 }
@@ -1629,6 +1695,7 @@ impl App {
                 0x2C => (*(l as *mut MeasureItem)).height = self.dp(ROW) as u32,
                 // a menu of ours has opened, `l` is its window: square corners and a thin line like the rest
                 0x121 if w == 2 => square(l as H),
+                0x4E if (*(l as *const Notify)).code == -12 => return self.line_beside(l),
                 0x4E => self.notify(l),
                 // no frame of Windows: the whole window is ours
                 0x83 if w != 0 => {}
@@ -1642,6 +1709,12 @@ impl App {
                     self.send_inside();
                 }
                 WM_FOUND => self.take_found(),
+                0x111 if l as H == self.pick_field.get() && w >> 16 == 0x300 => {
+                    self.pick_late.set(Some(None));
+                    SetTimer(h, TIMER_PICK, 150, null());
+                }
+                0x113 if w == TIMER_PICK => self.show_pick(),
+                WM_LISTED => self.take_listed(),
                 0x113 if matches!(w, TIMER_REFRESH | TIMER_DRIVES) && self.busy() => {}
                 0x113 if w == TIMER_DRIVES => {
                     KillTimer(h, TIMER_DRIVES);

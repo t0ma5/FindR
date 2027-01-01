@@ -1,4 +1,4 @@
-//! Writes results to a file: TXT, CSV, HTML or EFU.
+//! Writes results to a file: TXT, CSV, HTML or a file list (.findr).
 
 use std::io::{self, Write};
 
@@ -7,7 +7,8 @@ pub enum Kind {
     Txt,
     Csv,
     Html,
-    Efu,
+    /// The columns are those of Everything's .efu, so one reader does for both.
+    List,
 }
 
 pub struct Item {
@@ -19,7 +20,7 @@ pub struct Item {
 }
 
 impl Kind {
-    pub const ALL: [(Kind, &str); 4] = [(Kind::Txt, "txt"), (Kind::Csv, "csv"), (Kind::Html, "html"), (Kind::Efu, "efu")];
+    pub const ALL: [(Kind, &str); 4] = [(Kind::Txt, "txt"), (Kind::Csv, "csv"), (Kind::Html, "html"), (Kind::List, "findr")];
 
     pub fn of(path: &str) -> Option<Kind> {
         let end = path.rsplit_once('.')?.1;
@@ -89,7 +90,7 @@ pub fn write(
             }
             out.write_all(b"</table>\n</html>\n")?;
         }
-        Kind::Efu => {
+        Kind::List => {
             out.write_all(b"Filename,Size,Date Modified,Date Created,Attributes\r\n")?;
             for i in items {
                 let time = match i.mtime {
@@ -136,7 +137,7 @@ mod tests {
 
     #[test]
     fn own_lists_can_be_read_again() {
-        let x = crate::places::read_list("l", &text(Kind::Efu)).unwrap();
+        let x = crate::places::read_list("l", &text(Kind::List)).unwrap();
         let mut p: Vec<_> = (0..x[0].len()).map(|i| (x[0].path(i), x[0].size(i), x[0].is_dir(i))).collect();
         p.sort();
         let s = |t: &str| t.as_bytes().to_vec();

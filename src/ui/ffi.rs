@@ -118,6 +118,14 @@ pub struct ListItem {
 }
 
 #[repr(C)]
+pub struct NotifyDraw {
+    pub head: Notify,
+    pub stage: u32,
+    pub dc: H,
+    pub rect: Rect,
+}
+
+#[repr(C)]
 pub struct NotifyText {
     pub head: Notify,
     pub item: ListItem,
@@ -197,18 +205,6 @@ pub struct FileOperation {
 }
 
 #[repr(C)]
-pub struct BrowseInfo {
-    pub owner: H,
-    pub root: H,
-    pub name: *mut u16,
-    pub title: *const u16,
-    pub flags: u32,
-    pub callback: *const c_void,
-    pub l: isize,
-    pub image: i32,
-}
-
-#[repr(C)]
 pub struct OpenFileName {
     pub size: u32,
     pub owner: H,
@@ -237,7 +233,6 @@ pub struct OpenFileName {
 #[link(name = "comdlg32", kind = "raw-dylib")]
 extern "system" {
     pub fn GetSaveFileNameW(o: *mut OpenFileName) -> i32;
-    pub fn GetOpenFileNameW(o: *mut OpenFileName) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -366,13 +361,10 @@ extern "system" {
 extern "system" {
     pub fn ShellExecuteW(h: H, verb: *const u16, file: *const u16, args: *const u16, dir: *const u16, show: i32) -> isize;
     pub fn SHFileOperationW(o: *mut FileOperation) -> i32;
-    pub fn SHBrowseForFolderW(b: *const BrowseInfo) -> H;
-    pub fn SHGetPathFromIDListEx(id: H, out: *mut u16, n: u32, flags: i32) -> i32;
     pub fn SHGetFileInfoW(p: *const u16, attributes: u32, out: *mut FileInfo, n: u32, flags: u32) -> H;
 }
 
 #[link(name = "ole32", kind = "raw-dylib")]
 extern "system" {
-    pub fn CoTaskMemFree(p: H);
     pub fn CoInitializeEx(r: *const c_void, kind: u32) -> i32;
 }

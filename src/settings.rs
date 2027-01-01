@@ -14,7 +14,7 @@ shortcut = Ctrl+Space
 
 # More places: folders on USB, network and encrypted drives, and file lists:
 # folder = E:\\Photos
-# list = C:\\Lists\\old disk.efu
+# list = C:\\Lists\\old disk.findr
 
 # Read the folders again every night at 3:00:
 # daily = yes

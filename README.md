@@ -32,7 +32,7 @@ Open the menu (the three dots) and choose "Settings". The lists there are empty 
 - **Start with Windows.** Without a window, so that the shortcut works at once.
 - **Left out.** Folders that are not found, with everything in them. This saves memory, too.
 - **More places.** Folders or whole drives on USB, network and encrypted drives. FindR reads them once and then watches them for changes. When a drive goes away, its names are dropped, and when it comes back, it is read again. Some drives don't tell when files change: for those, "Read them again every night" reads all added folders again at 3:00. This switch shows up once a folder is added.
-- **File lists.** `.efu` files from Everything or FindR, for drives that are not connected. What they hold is marked "Offline" and can't be renamed or deleted. FindR reads a list again when its file changes.
+- **File lists.** FindR's own `.findr` lists, and `.efu` lists from Everything, for drives that are not connected. What they hold is marked "Offline" and can't be renamed or deleted. FindR reads a list again when its file changes.
 - **Open settings file.** All of this is in one small text file, which can also be changed by hand. Changes made there count when this page is opened again.
 - **About.** The version, and links to the latest release and the source code.
 
@@ -45,7 +45,7 @@ The lines in the settings file:
 | `shortcut = Ctrl+Space` | The keys that open FindR |
 | `exclude = C:\Windows` | Leaves out a folder. One line for each folder |
 | `folder = E:\Photos` | Adds a folder or drive. One line for each |
-| `list = C:\Lists\old disk.efu` | Adds a file list. One line for each |
+| `list = C:\Lists\old disk.findr` | Adds a file list. One line for each |
 | `daily = yes` | Reads the added folders again every night at 3:00 |
 
 FindR can hold 15 places: built-in drives, added folders and file lists together. A file list counts once for each drive in it.
@@ -124,7 +124,7 @@ Ctrl+S, or "Save results" in the menu, writes all results to a file, in the orde
 | TXT | Full paths, one in each line |
 | CSV | Name, path, size and date, for Excel |
 | HTML | The same as a web page |
-| EFU | A file list, for Everything or FindR |
+| FINDR | A file list that FindR can add again, for example of a drive before you unplug it |
 
 If some of the names come from a folder you added, FindR warns first: on an encrypted drive those names are protected, in the saved file they are not.
 
