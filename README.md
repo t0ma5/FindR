@@ -65,7 +65,6 @@ Nobody has to remember these. The menus Kind, Date, Size and Match, below the se
 | `file:` | Only files, for example `file: report` |
 | `folder:` | Only folders, for example `folder: report` |
 | `photos\img` | Names that start with `img`, in a folder whose name ends with `photos`, and everything inside them |
-
 | `size:>100mb` `size:1mb..5mb` | Files by size |
 | `dm:today` `dm:week` `dm:2026-03` `dm:>2026-01-15` | By date modified. Also `yesterday`, `month` and `year`, for the last 30 and 365 days |
 | `cute near:3 cat` | Both words, at most 3 words apart |
@@ -82,7 +81,12 @@ Two buttons below the search field. Both are off each time the window opens. Fil
 - **Inside documents** shows a second field, "Text inside". The first field still says which files to look at, for example `ext:pdf invoice`. In "Text inside" you can use words, `"quotes"`, `|`, `!`, `near:`, `case:` and `accents:`.
 - **Inside archives** also finds names of files in archives. With both on, documents in archives are read, too.
 
-@KINDS@
+| | Kinds |
+|---|---|
+| Documents | PDF, EPUB, Word, Excel and PowerPoint (also the old `.doc`, `.xls`, `.ppt`), OpenOffice and LibreOffice, RTF, web pages, plain text and source code |
+| Archives | ZIP, RAR, 7z, TAR (also packed with gz, bz2, xz or zst), CAB, ISO and comic books (CBZ, CBR, CB7, CBT) |
+
+7z, TAR, CAB and ISO, and texts in RAR files, are read with a library that is part of Windows 11. It can't read every file: discs with only the newer UDF format, for example, are not read. On Windows 10 these kinds are not read, but ZIP files and the names in RAR files are.
 
 What files say about themselves can be searched without a button:
 
@@ -94,7 +98,7 @@ What files say about themselves can be searched without a button:
 | `camera:` `taken:2026-03` | Photos |
 | `author:"anna smith"` | Documents and photos |
 
-Not read: scanned pages without text, files with a password, and cloud files that are not on this PC. FindR says how many files it could not read. A separate process with few rights opens the files. It ends when the window closes, and nothing of what it reads is saved.
+Not read: archives inside archives, scanned pages without text, files with a password, and cloud files that are not on this PC. FindR says how many files it could not read. A separate process with few rights opens the files. It ends when the window closes, and nothing of what it reads is saved.
 
 ## Keys
 

@@ -6,6 +6,7 @@
 use crate::read::{self, Why};
 use crate::search::{Item, Query, TextSearch};
 use crate::sys;
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -239,6 +240,14 @@ fn look(s: &Shared, now: &Now, file: u32, path: &str) {
         say(HIT, &b);
     };
     let stopped = || s.job.load(Ordering::Relaxed) != now.id;
+    // a large file takes its time: said again now and then, so that it isn't taken for one that hangs
+    let last = Cell::new(Instant::now());
+    let alive = || {
+        if last.get().elapsed() > SIGN_OF_LIFE {
+            last.set(Instant::now());
+            say(START, &head);
+        }
+    };
     let mut problem = Problem::None;
     let mut told = |r: Result<(), Why>| {
         if let Err(w) = &r {
@@ -260,7 +269,12 @@ fn look(s: &Shared, now: &Now, file: u32, path: &str) {
                 }
             }
         };
-        let r = read::texts_in(path, &|e| !e.dir && read::is_document(&e.name) && wanted(e, true), &mut |e, t| {
+        let mut inner = Problem::None;
+        let r = read::texts_in(path, &|e| {
+            alive();
+            !e.dir && read::is_document(&e.name) && wanted(e, true)
+        }, &mut |e, t| {
+            alive();
             if open.as_ref().is_none_or(|o| o.0.name != e.name) {
                 close(open.take());
                 let e = read::Entry { name: e.name.clone(), size: e.size, mtime: e.mtime, dir: false };
@@ -268,20 +282,31 @@ fn look(s: &Shared, now: &Now, file: u32, path: &str) {
             }
             match (t, &mut open) {
                 (Ok(t), Some(o)) => o.2 = o.2 || o.1.feed(t),
-                _ => open = None,
+                (Err(w), _) => {
+                    // what was found before it broke off counts
+                    close(open.take().filter(|o| o.2));
+                    if inner == Problem::None || matches!(w, Why::Password) {
+                        inner = Problem::from(&w);
+                    }
+                }
+                _ => {}
             }
             !stopped()
         });
         if !stopped() {
             close(open);
         }
-        told(r);
+        // what is wrong with one thing in it is told, too: "nothing found" alone would not be true
+        if told(r) {
+            problem = inner;
+        }
     } else if read::is_archive(path) {
         let (date, size) = stamp(path);
         let kept = s.archives.lock().unwrap().get(path).filter(|k| (k.0, k.1) == (date, size)).map(|k| k.2.clone());
         let list = kept.or_else(|| {
             let mut v = Vec::new();
             let good = told(read::names(path, &mut |e| {
+                alive();
                 v.push(e);
                 !stopped()
             }));
@@ -329,10 +354,12 @@ fn look(s: &Shared, now: &Now, file: u32, path: &str) {
             let mut t = TextSearch::new(&now.text);
             let mut sure = false;
             let r = read::text(path, &mut |piece| {
+                alive();
                 sure = t.feed(piece);
                 !sure && !stopped()
             });
-            yes = told(r) && (sure || t.end());
+            let whole = told(r);
+            yes = sure || whole && t.end();
         }
         if yes && !stopped() {
             hit(None);
@@ -382,6 +409,7 @@ struct Current {
 }
 
 const PATIENCE: Duration = Duration::from_secs(20);
+const SIGN_OF_LIFE: Duration = Duration::from_secs(3);
 const FILES_AT_ONCE: usize = 1000;
 
 struct Manager {

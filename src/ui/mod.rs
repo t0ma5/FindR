@@ -1622,16 +1622,14 @@ impl App {
                     let d = &mut *(l as *mut NotifyText);
                     if d.item.mask & 1 != 0 && d.item.text_max > 0 {
                         let Some(&id) = self.rows.borrow().get(d.item.item as usize) else { return };
-                        let s = self.store.borrow();
-                        let x = &s.drives[id.drive()];
-                        let i = id.slot();
-                        let mut t = to_utf16(x.names.get(i));
-                        t.extend(utf16(", "));
-                        t.extend(to_utf16(&x.folder(i)));
-                        if !x.is_dir(i) {
-                            t.extend(utf16(&format!(", {}", text::size(x.size(i)))));
+                        // also for what lies in an archive
+                        let a = self.about(id);
+                        let mut t = format!("{}, {}", a.name, a.folder);
+                        if !a.dir {
+                            t += &format!(", {}", text::size(a.size));
                         }
-                        t.extend(utf16(&format!(", {}", text::date(x.mtime[i], text::now()))));
+                        t += &format!(", {}", text::date(a.mtime, text::now()));
+                        let mut t = utf16(&t);
                         t.truncate(d.item.text_max as usize - 1);
                         t.push(0);
                         std::ptr::copy_nonoverlapping(t.as_ptr(), d.item.text, t.len());

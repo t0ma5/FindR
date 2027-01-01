@@ -207,12 +207,17 @@ impl App {
         }
         if i.archives.get() && !in_meta {
             let (sort, turned) = self.sort.get();
-            let mut all = self.store.borrow_mut().find(&Query::parse("ext:zip;rar;cbz;cbr"), sort);
+            let kinds = Query::parse(&format!("ext:{}", read::ARCHIVES.join(";")));
+            let mut all = self.store.borrow_mut().find(&kinds, sort);
             if turned {
                 all.reverse();
             }
             let store = self.store.borrow();
-            send.extend(all.into_iter().filter(|id| !store.drives[id.drive()].offline));
+            send.extend(all.iter().filter(|id| {
+                let (x, s) = (&store.drives[id.drive()], id.slot());
+                let name = std::str::from_utf8(x.names.get(s));
+                !x.offline && !x.is_dir(s) && name.is_ok_and(read::is_archive)
+            }));
         }
         let files = {
             let store = self.store.borrow();

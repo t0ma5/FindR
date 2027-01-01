@@ -93,3 +93,23 @@ fn goes_on_when_the_process_dies() {
     println!("killed in time: {killed}, {} files, problems {:?}", last.done, last.problems);
     assert_eq!(hits, (0..1500).filter(|i| i % 3 == 0).collect::<Vec<u32>>());
 }
+
+/// What is found in real files, each in a job of its own, with the rights the reader has in the app:
+/// `FINDR_TEST_FILES=folder FINDR_TEST_TEXT="some words" cargo test files_of_a_folder -- --ignored --nocapture`.
+#[test]
+#[ignore = "needs a folder with files"]
+fn files_of_a_folder() {
+    let dir = std::env::var("FINDR_TEST_FILES").expect("FINDR_TEST_FILES is not set");
+    let text = std::env::var("FINDR_TEST_TEXT").unwrap_or_default();
+    let mut files: Vec<String> =
+        std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path().to_str().unwrap().to_string()).collect();
+    files.sort();
+    let (link, from) = reader();
+    for (i, f) in files.iter().enumerate() {
+        let name = f.rsplit('\\').next().unwrap();
+        let t = std::time::Instant::now();
+        link.search(i as u32 + 1, Job { main: String::new(), text: text.clone(), files: vec![f.clone()] });
+        let (hits, last) = wait(&from, i as u32 + 1);
+        println!("{name:24} {:3} hits, {:4} ms, problems {:?}", hits.len(), t.elapsed().as_millis(), last.problems);
+    }
+}

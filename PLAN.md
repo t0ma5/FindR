@@ -3,7 +3,8 @@
 Press a shortcut, type, see matching files and folders at once. Dark, light on memory, Windows ARM64 first.
 The program file is `findr.exe`.
 
-Status (2027-01-01): milestones 0 and 1 are done. Milestones 2 and 3 are built and have to prove themselves in daily use.
+Status (2027-01-02): milestones 0 and 1 are done. Milestones 2 to 5 are built and have to prove themselves in daily use.
+There is no release yet, and the portable version is put off.
 Two parts of milestone 3 are still open: the full right-click menu of Windows, and testing with a screen reader.
 
 ## Why build it
@@ -72,6 +73,24 @@ Same laptop, same drives and exclude list. The service reads both drives at the 
   name in them comes or goes.
 - Not tested: a start right after Windows boots, a journal that has wrapped, copying to the clipboard, several screens with
   different scaling, screen readers.
+
+## Results of milestone 4
+
+| What | Measured |
+|---|---|
+| Names in all 1,287 archives on both drives | 4 s, the first time |
+| One phrase in a folder with all file types | 46 files found, under 2 s |
+| FindR's own memory while it reads | 54 to 58 MB, as before |
+| The reader's memory | 2 to 360 MB, back to nothing when the window is hidden |
+| Program size | 1.5 MB |
+| Cost of 7z, TAR, CAB and ISO | about 8 kB, because Windows brings the library |
+
+- Every kind in the README was found by a phrase, by the real reader with its few rights. 21 real RAR files of versions 4 and
+  5 gave the same names as 7-Zip.
+- 89 files were damaged in 2,000 ways each. None made the reader crash or hang.
+- 15 of the 1,287 archives could not be read: test files that are broken on purpose, boot discs without a file list, and one
+  CAB of an installer that the library of Windows refuses but 7-Zip reads.
+- Not tested: Windows 10, real cloud files, RAR files in several parts.
 
 ## Main decisions
 
@@ -154,7 +173,8 @@ network indexes, run history. ReFS and FAT volumes are not found by themselves, 
 `two words` both · `a|b` either · `!word` not · `"exact words"` · `*.pdf` · `ext:jpg;png` · `file:` `folder:` ·
 `a\b` across folders · `size:>100mb` · `dm:today` `dm:>2026-01-01` · `cute near:6 cat` at most 6 words apart
 
-Not built yet: `size:`, `dm:`, `near:`, `case:` and `accents:`. Regular expressions later, if missed.
+Nobody has to know these: the menus Kind, Date, Size and Match write them into the search field. Regular expressions later,
+if missed.
 
 **Loose matching**, always on: `cafe` finds `cafés`, and `"cute cat"` finds `cute-cat.jpg` and `cute_cat.png`. Without quotes
 the two words match those names anyway. It also means `uber` finds `über`; `case:` and `accents:` in front of a word make it
@@ -170,7 +190,8 @@ exact. Names with accents get a second, plain copy in the index. Milestone 0 cou
 - Typing one of these starts the reader. Only file types that can have the field are opened, and the rest of the search
   narrows them first. Results come in one by one, like with the quick toggles.
 - What was read stays in memory until the window is hidden, so the next key press is fast. Nothing is saved on disk.
-- Try the property reader that Windows has first: it knows MP3, FLAC, JPEG, MP4 and Office without code of ours.
+- Music, videos and photos are read with the property reader of Windows. It gives nothing for OGG, Opus and WebP. Documents are
+  read by our own code, because Windows gave nothing for most of them.
 
 ## Saving results
 
@@ -194,7 +215,7 @@ moment, so results come in one by one, with a progress line and Cancel. The 16 m
 | Toggle | Does | Reads |
 |---|---|---|
 | Inside documents | Opens a second field, "Text inside". The main field still narrows by name, folder or type | PDF, EPUB, Word, Excel, PowerPoint, OpenOffice, LibreOffice, plain text |
-| Inside ZIP and RAR | The main field also matches names of files in archives | ZIP, RAR |
+| Inside archives | The main field also matches names of files in archives | ZIP, RAR, 7z, TAR, CAB, ISO |
 
 With both on, documents in archives are read too. "Text inside" starts only when the main field has something in it, so
 one stray letter never reads the whole disk.
@@ -202,11 +223,12 @@ one stray letter never reads the whole disk.
 - **Separate process.** The same program file starts a second time as the reader, with the first toggle or metadata word,
   and closes when the window is hidden. FindR stays small, and a broken or harmful file can crash only the reader, which
   runs with as few rights as possible.
-- **Readers.** EPUB, new Office and OpenDocument files are ZIP files with XML: our own code. For PDF and old Office files
-  (.doc, .xls, .ppt), first test the text filters that Windows has. If they are not enough, a library would be the first
-  dependency, so that is decided then.
-- **RAR.** Listing names needs only the file headers. For unpacking, test the archive support in Windows first.
-  The official UnRAR code is C++, needs a C++ compiler and has its own licence terms.
+- **Readers.** EPUB, new Office and OpenDocument files are ZIP files with XML: our own code. PDF is
+  our own code too: the filter of Windows was several times slower and failed on files that were cut off or damaged. It is
+  used for one case, locked PDFs that open without a password. Old Office files (.doc, .xls, .ppt) go through the filter of
+  Windows.
+- **Archives.** ZIP and the names in RAR files are our own code. Everything else goes through `archiveint.dll`, the archive
+  library that Windows 11 brings. So neither the 7-Zip library nor UnRAR is needed.
 - **Not found, and said so in the window:** scanned PDFs without text, files with a password, files on offline drives.
   Online-only cloud files are skipped, because reading would download them.
 - **Nothing is saved.** No text index on disk.
@@ -236,6 +258,8 @@ not an extra. It is not done yet.
 
 ## Setup or portable
 
+The setup is built. The portable version is only a plan so far.
+
 One program file does everything: window, service and reader are the same file started in different ways.
 
 | | Setup | Portable |
@@ -260,9 +284,9 @@ program and run with full rights. Setup is the one for daily use.
 3. **Settings.** *Built, in daily test.* Settings page with exclusions, file lists and extra drives, all empty at first and
    set by hand. Rename, delete, saving results. *Not done, still open:* the full right-click menu of Windows, and testing
    with a screen reader.
-4. **Inside files.** Metadata, names in ZIP and RAR, text in documents, then documents in archives. Done when a test folder
+4. **Inside files.** *Built, in daily test.* Metadata, names in archives, text in documents, then documents in archives. Done when a test folder
    with every file type gives the right hits and FindR's own memory hasn't grown.
-5. **Release.** Setup and portable version, start with Windows, x64 build, README.
+5. **Release.** *Built, not released.* Setup, start with Windows, x64 build, README. The portable version is put off.
 
 ## Tools
 
