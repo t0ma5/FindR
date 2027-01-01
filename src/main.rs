@@ -1,5 +1,5 @@
 //! findr                  the window. From outside its place in Program Files it offers to install or update
-//! findr --here           the window, without that offer
+//! findr --apart          the window, without that offer, and beside one that is open already. For testing
 //! findr --hidden         the same, but it waits for the shortcut
 //! findr install USER     copies the program and sets up the service (needs admin rights)
 //! findr uninstall        takes both away
@@ -15,6 +15,7 @@ use std::io;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let user = || args.get(1).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput));
+    let hidden = args.iter().any(|a| a == "--hidden");
     let result = match args.first().map(String::as_str) {
         Some("service") => user().and_then(|u| service::service(u)),
         Some("install") => user().and_then(|u| service::install(u)),
@@ -24,15 +25,15 @@ fn main() {
             Ok(())
         }
         Some("--hidden") => {
-            ui::run(true, false);
+            ui::run(true, false, false);
             Ok(())
         }
-        Some("--here") => {
-            ui::run(false, false);
+        Some("--apart") => {
+            ui::run(hidden, false, true);
             Ok(())
         }
         _ => {
-            ui::run(false, true);
+            ui::run(false, true, false);
             Ok(())
         }
     };

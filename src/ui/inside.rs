@@ -109,6 +109,9 @@ impl App {
     }
 
     pub fn click_toggle(&self, x: i32, y: i32) {
+        if let Some(k) = self.filters.get().iter().position(|b| inside(b, x, y)) {
+            return self.filter_menu(k);
+        }
         let hit = self.inside.buttons.get().iter().position(|b| inside(b, x, y));
         match hit {
             Some(i) => self.toggle(i == 0),
@@ -133,6 +136,7 @@ impl App {
             x += w + dp(28);
         }
         i.buttons.set(buttons);
+        self.paint_filters(pen, f, r, top, bottom);
         self.fill(pen.dc, 0, bottom, r.right, bottom + 1, 3);
         if i.documents.get() {
             self.fill(pen.dc, 0, self.head(), r.right, self.head() + 1, 3);

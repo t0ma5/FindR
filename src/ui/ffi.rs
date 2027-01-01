@@ -279,6 +279,7 @@ extern "system" {
     pub fn GetWindowRect(h: H, r: *mut Rect) -> i32;
     pub fn GetClientRect(h: H, r: *mut Rect) -> i32;
     pub fn ScreenToClient(h: H, p: *mut Point) -> i32;
+    pub fn ClientToScreen(h: H, p: *mut Point) -> i32;
     pub fn GetCursorPos(p: *mut Point) -> i32;
     pub fn MonitorFromPoint(p: Point, flags: u32) -> H;
     pub fn GetMonitorInfoW(m: H, i: *mut Monitor) -> i32;

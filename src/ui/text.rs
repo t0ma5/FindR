@@ -62,6 +62,36 @@ pub const NOT_CONNECTED: &str = "Not connected";
 pub const READING_IT: &str = "Being read";
 pub const TOO_MANY: &str = "too many places, 15 is the most";
 
+pub mod filters {
+    pub const KIND: &str = "Kind";
+    pub const ANY_KIND: &str = "Any kind";
+    pub const FOLDERS: &str = "Folders";
+    pub const DOCUMENTS: &str = "Documents";
+    pub const PICTURES: &str = "Pictures";
+    pub const MUSIC: &str = "Music";
+    pub const VIDEOS: &str = "Videos";
+    pub const ARCHIVES: &str = "Archives";
+    pub const PROGRAMS: &str = "Programs";
+    pub const DATE: &str = "Date";
+    pub const ANY_DATE: &str = "Any date";
+    pub const TODAY: &str = "Today";
+    pub const YESTERDAY: &str = "Yesterday";
+    pub const WEEK: &str = "Last 7 days";
+    pub const MONTH: &str = "Last 30 days";
+    pub const YEAR: &str = "Last 365 days";
+    pub const SIZE: &str = "Size";
+    pub const ANY_SIZE: &str = "Any size";
+    pub const EMPTY: &str = "Empty files";
+    pub const UNDER_1_MB: &str = "Under 1 MB";
+    pub const OVER_10_MB: &str = "Over 10 MB";
+    pub const OVER_100_MB: &str = "Over 100 MB";
+    pub const OVER_1_GB: &str = "Over 1 GB";
+    pub const MATCH: &str = "Match";
+    pub const CAPITALS: &str = "Capital letters";
+    pub const ACCENTS: &str = "Accents";
+    pub const NEAR: &str = "Words close together";
+}
+
 pub mod settings {
     pub const KEYS: &str = "Opening";
     pub const AUTOSTART: &str = "Start with Windows";

@@ -62,7 +62,7 @@ fn read() {
     }
     s.find(&Query::parse("a"), Sort::Date);
     for text in ["a", "e", "re", "report", "c:", "config json", "cafe", "\"read me\"", "*.pdf", "*e*", "ext:jpg;png",
-        "windows system", "!e txt", "users\\d", "zzzqqqxxx", "a b c d e"]
+        "windows system", "!e txt", "users\\d", "zzzqqqxxx", "a b c d e", "read me", "read near:3 me", "config near:3 json", "e near:3 a"]
     {
         let q = Query::parse(text);
         let mut n = 0;

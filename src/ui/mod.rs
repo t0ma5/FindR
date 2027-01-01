@@ -6,6 +6,7 @@
 
 mod ffi;
 mod files;
+mod filters;
 mod inside;
 mod page;
 mod text;
@@ -118,6 +119,7 @@ struct App {
     rename_proc: Cell<Option<Proc>>,
     held: Cell<bool>,
     inside: Inside,
+    filters: Cell<[Rect; 4]>,
     /// Only here to offer the update.
     offers: Cell<bool>,
     installing: Cell<bool>,
@@ -170,6 +172,7 @@ thread_local! {
         rename_proc: Cell::new(None),
         held: Cell::new(false),
         inside: Inside::new(),
+        filters: Cell::default(),
         offers: Cell::new(false),
         installing: Cell::new(false),
         hand_over: Cell::new(false),
@@ -1292,6 +1295,7 @@ impl App {
             0x5A if ctrl && in_list => self.undo(),
             0x31 if ctrl => self.toggle(true),
             0x32 if ctrl => self.toggle(false),
+            0x33..=0x36 if ctrl => self.filter_menu(key as usize - 0x33),
             0x09 => unsafe {
                 // the field, "Text inside" when it is there, the list
                 let second = self.inside.documents.get().then(|| self.inside.field.get());
@@ -1737,8 +1741,8 @@ unsafe extern "system" fn lines_proc(h: H, m: u32, w: usize, l: isize) -> isize 
     r.unwrap_or_else(|| CallWindowProcW(old, h, m, w, l))
 }
 
-/// `offer`: to install or update, when this isn't the installed program.
-pub fn run(hidden: bool, offer: bool) {
+/// `offer`: to install or update, when this isn't the installed program. `apart`: also if one is open already.
+pub fn run(hidden: bool, offer: bool, apart: bool) {
     let standing = if offer { setup::standing() } else { Standing::Ready };
     if matches!(standing, Standing::Copy) {
         return start_installed();
@@ -1746,7 +1750,7 @@ pub fn run(hidden: bool, offer: bool) {
     unsafe {
         let class = wide(CLASS);
         let there = FindWindowW(class.as_ptr(), null());
-        if !there.is_null() && matches!(standing, Standing::Ready) {
+        if !there.is_null() && !apart && matches!(standing, Standing::Ready) {
             AllowSetForegroundWindow(u32::MAX);
             PostMessageW(there, WM_SHOW, 0, 0);
             return;

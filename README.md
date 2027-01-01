@@ -52,6 +52,8 @@ FindR can hold 15 places: built-in drives, added folders and file lists together
 
 ## Search words
 
+Nobody has to remember these. The menus Kind, Date, Size and Match, below the search field, write the common ones for you.
+
 | Type | Finds |
 |---|---|
 | `holiday photo` | Names with both words, in any order |
@@ -67,8 +69,9 @@ FindR can hold 15 places: built-in drives, added folders and file lists together
 | `size:>100mb` `size:1mb..5mb` | Files by size |
 | `dm:today` `dm:week` `dm:2026-03` `dm:>2026-01-15` | By date modified. Also `yesterday`, `month` and `year`, for the last 30 and 365 days |
 | `cute near:3 cat` | Both words, at most 3 words apart |
-| `case:Anna` | Capital letters count |
-| `accents:café` | Accents count |
+| `kind:picture` | Also `document`, `music`, `video`, `archive` and `program` |
+| `case:Anna` | Capital letters count. `case:` alone counts for all words |
+| `accents:café` | Accents count. `accents:` alone counts for all words |
 
 A plain word also matches the folders above a file. Capital letters and accents make no difference: `cafe` finds `Cafés`.
 
@@ -100,6 +103,7 @@ Not read: scanned pages without text, files with a password, and cloud files tha
 | Ctrl+Space | Show the window |
 | Down, Up, Page up, Page down | Move in the list without leaving the search field |
 | Ctrl+1, Ctrl+2 | Switch "Inside documents" and "Inside archives" |
+| Ctrl+3 to Ctrl+6 | Open the menus Kind, Date, Size and Match |
 | Tab | Go to the next field or the list. In the list, Shift and Ctrl select several |
 | Enter | Open |
 | Ctrl+Enter | Show in folder |

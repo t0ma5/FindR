@@ -306,7 +306,8 @@ fn near_word(text: &str) -> Option<usize> {
 
 /// `quote`: where the quotes began. What stands before them can still be `!`, `case:` and the like.
 /// `all`: with the words that make sense for files only, not for text.
-fn atom(text: &str, quote: Option<usize>, all: bool) -> Option<Atom> {
+/// `strict`: case and accents count for every plain word.
+fn atom(text: &str, quote: Option<usize>, all: bool, strict: (bool, bool)) -> Option<Atom> {
     let mut rest = text;
     let mut plain_from = quote.unwrap_or(usize::MAX);
     let (mut not, mut case, mut accents) = (false, false, false);
@@ -328,11 +329,16 @@ fn atom(text: &str, quote: Option<usize>, all: bool) -> Option<Atom> {
     if text.is_empty() {
         return None;
     }
-    let what = if case || accents {
+    let word = |case, accents| {
+        if !case && !accents {
+            return Pattern::Word(plain(text));
+        }
         let want = exact(&text.encode_utf16().collect::<Vec<_>>(), case, accents);
         Pattern::Exact { loose: plain(text), want, case, accents }
-    } else if quote.is_some() || !all {
-        Pattern::Word(plain(text))
+    };
+    let (to_case, to_accents) = (case || strict.0, accents || strict.1);
+    let what = if case || accents || quote.is_some() || !all {
+        word(to_case, to_accents)
     } else if text == "file:" {
         Pattern::Files
     } else if text == "folder:" {
@@ -343,6 +349,8 @@ fn atom(text: &str, quote: Option<usize>, all: bool) -> Option<Atom> {
             return None;
         }
         Pattern::Ext(list)
+    } else if let Some(t) = text.strip_prefix("kind:") {
+        Pattern::Ext(words::kind(t)?.iter().map(|e| e.as_bytes().to_vec()).collect())
     } else if let Some(t) = text.strip_prefix("size:") {
         let (from, to) = words::size(t)?;
         Pattern::Size(from, to)
@@ -356,7 +364,7 @@ fn atom(text: &str, quote: Option<usize>, all: bool) -> Option<Atom> {
     } else if text.contains('\\') {
         Pattern::Path(text.split('\\').map(plain).collect())
     } else {
-        Pattern::Word(plain(text))
+        word(to_case, to_accents)
     };
     Some(Atom { not, what })
 }
@@ -377,6 +385,8 @@ impl Query {
 
     fn read(text: &str, all: bool) -> Query {
         let mut q = Query::default();
+        // alone, they are about all words
+        let strict = (words::has_word(text, "case:"), words::has_word(text, "accents:"));
         let mut group = Vec::new();
         let mut word = String::new();
         let mut apart = None;
@@ -391,7 +401,7 @@ impl Query {
                     if quote.is_none() && near_word(&word).is_some() {
                         apart = near_word(&word);
                     } else {
-                        q.take(&word, quote, all, &mut group);
+                        q.take(&word, quote, all, strict, &mut group);
                     }
                     word.clear();
                     quote = None;
@@ -404,7 +414,7 @@ impl Query {
         }
         // a quote that isn't closed yet: the user is still typing
         if in_quotes {
-            q.take(word.trim_end(), quote, all, &mut group);
+            q.take(word.trim_end(), quote, all, strict, &mut group);
         }
         if !group.is_empty() {
             q.close(&mut group, &mut apart);
@@ -412,7 +422,14 @@ impl Query {
         q
     }
 
-    fn take(&mut self, word: &str, quote: Option<usize>, all: bool, group: &mut Vec<Atom>) {
+    fn take(
+        &mut self,
+        word: &str,
+        quote: Option<usize>,
+        all: bool,
+        strict: (bool, bool),
+        group: &mut Vec<Atom>,
+    ) {
         if all {
             // also `artist:"two words"`
             let (not, w) = word.strip_prefix('!').map_or((false, word), |w| (true, w));
@@ -429,7 +446,7 @@ impl Query {
                 }
             }
         }
-        group.extend(atom(word, quote, all));
+        group.extend(atom(word, quote, all, strict));
     }
 
     /// A finished group. After `near:` its word joins the one before.
@@ -450,6 +467,16 @@ impl Query {
                     _ => {}
                 }
             }
+        }
+        // exact words stay what they are, and how close they stand is one more test
+        let loose = |g: &[Atom]| match g {
+            [Atom { not: false, what: Pattern::Word(w) | Pattern::Exact { loose: w, .. } }] => Some(w.clone()),
+            [Atom { not: false, what: Pattern::Near(w) }] => w.last().map(|w| w.0.clone()),
+            _ => None,
+        };
+        if let (Some(most), Some(b), Some(a)) = (most, loose(&g), self.groups.last().and_then(|g| loose(g))) {
+            let at = self.groups.len() - 1;
+            self.groups.insert(at, vec![Atom { not: false, what: Pattern::Near(vec![(a, 0), (b, most)]) }]);
         }
         self.groups.push(g);
     }
@@ -889,6 +916,11 @@ mod tests {
         assert!(yes("size:>4mb size:<=5mb", "x") && yes("size:5mb", "x") && !yes("size:>5mb", "x"));
         assert!(yes("size:1mb..5mb dm:2023 dm:2023-11 !dm:2024", "x") && !yes("dm:>2023", "x"));
         assert!(yes("size: dm:> cat", "cat")); // still typing
+        // alone: for all words
+        assert!(yes("case: Cat Dog", "Cat Dog") && !yes("case: Cat Dog", "Cat dog") && !yes("Cat case:", "cat"));
+        assert!(yes("case: Cat near:1 Dog", "Cat Dog") && !yes("case: Cat near:1 Dog", "Cat x Dog"));
+        assert!(!yes("case: Cat near:1 Dog", "cat Dog") && yes("case: size:5mb ext:JPG", "x.jpg"));
+        assert!(yes("kind:pictures", "x.JPG") && !yes("kind:music", "x.jpg"));
     }
 
     #[test]

@@ -138,6 +138,89 @@ fn year(text: &str) -> Option<Range> {
     })
 }
 
+/// Endings of one kind of file, for `kind:picture`. Also with an "s" at the end.
+pub fn kind(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name.to_lowercase().trim_end_matches('s') {
+        "document" => &[
+            "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf", "txt", "md", "csv", "epub",
+        ],
+        "picture" => &[
+            "jpg", "jpeg", "png", "gif", "webp", "heic", "avif", "bmp", "tif", "tiff", "svg", "ico", "psd", "dng",
+            "cr2", "cr3", "nef", "arw", "orf", "rw2",
+        ],
+        "music" => &["mp3", "flac", "m4a", "ogg", "opus", "wma", "wav", "aac", "aif", "aiff", "mid"],
+        "video" => &["mp4", "m4v", "mov", "mkv", "avi", "wmv", "webm", "mpg", "mpeg", "flv", "3gp"],
+        "archive" => &["zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst", "cab", "iso"],
+        "program" => &["exe", "msi", "bat", "cmd", "ps1", "lnk", "appx", "msix"],
+        _ => return None,
+    })
+}
+
+// ---- changing what is typed, for the menus ----
+
+/// How words match: written in front of everything they count for all words.
+pub const MATCH: [&str; 3] = ["case:", "accents:", "near:"];
+
+/// The words, where quotes hold some together.
+fn split(text: &str) -> Vec<&str> {
+    let mut quoted = false;
+    let gap = |c: char| {
+        quoted ^= c == '"';
+        c == ' ' && !quoted
+    };
+    text.split(gap).filter(|w| !w.is_empty()).collect()
+}
+
+fn begins(word: &str, with: &[&str]) -> bool {
+    let word = word.trim_start_matches('!');
+    with.iter().any(|b| word.starts_with(b))
+}
+
+pub fn has(text: &str, with: &[&str]) -> bool {
+    split(text).iter().any(|w| begins(w, with))
+}
+
+pub fn has_word(text: &str, word: &str) -> bool {
+    split(text).contains(&word)
+}
+
+/// Another filter in the place of those that begin like this. A space at the end, to go on typing.
+pub fn replace(text: &str, with: &[&str], new: &str) -> String {
+    let mut w = split(text);
+    w.retain(|w| !begins(w, with));
+    if !new.is_empty() {
+        w.push(new);
+    }
+    w.iter().map(|w| format!("{w} ")).collect()
+}
+
+pub fn without(text: &str, word: &str) -> String {
+    let mut w = split(text);
+    w.retain(|w| *w != word);
+    w.join(" ")
+}
+
+/// A word of a name, not a filter.
+fn is_plain(word: &str) -> bool {
+    !word.starts_with('!') && !word.contains(['|', '*', '?', '\\']) && (word.starts_with('"') || !word.contains(':'))
+}
+
+pub fn can_be_near(text: &str) -> bool {
+    split(text).windows(2).any(|w| is_plain(w[0]) && is_plain(w[1]))
+}
+
+/// `near:6` between words that stand next to each other.
+pub fn make_near(text: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for w in split(text) {
+        if is_plain(w) && out.last().is_some_and(|l| is_plain(l)) {
+            out.push("near:6");
+        }
+        out.push(w);
+    }
+    out.join(" ")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Field {
     Artist,
@@ -272,6 +355,18 @@ mod tests {
             assert_eq!(date(t), None, "{t}");
         }
         assert_eq!(back((2024, 3, 1), 1), (2024, 2, 29));
+    }
+
+    #[test]
+    fn menus_change_the_words() {
+        assert_eq!(replace("cat dm:today \"a dm: b\"", &["dm:"], "dm:week"), "cat \"a dm: b\" dm:week ");
+        assert_eq!(replace("cat ext:jpg", &["kind:", "ext:"], ""), "cat ");
+        assert_eq!(replace("", &["size:"], "size:0"), "size:0 ");
+        assert!(has("!dm:2026 x", &["dm:"]) && !has("\"dm: x\"", &["dm:"]) && has_word("case: Anna", "case:"));
+        assert_eq!(without("case: Anna", "case:"), "Anna");
+        assert_eq!(make_near("cute \"fat cat\" ext:jpg dog run"), "cute near:6 \"fat cat\" ext:jpg dog near:6 run");
+        assert!(can_be_near("a b") && !can_be_near("a size:0 b") && !can_be_near("a !b"));
+        assert!(kind("Pictures").is_some() && kind("").is_none() && kind("music").is_some());
     }
 
     #[test]

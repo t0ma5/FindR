@@ -1,0 +1,119 @@
+//! The menus Kind, Date, Size and Match. They only write search words into the field, so what is chosen is always seen
+//! there, and can be changed or deleted like any other word.
+
+use super::*;
+use findr_core::words::{self, MATCH};
+
+/// What a menu offers: the text, and the word it writes. An empty word takes the filter away.
+type Choices = &'static [(&'static str, &'static str)];
+
+pub const MENUS: [(&str, Choices); 3] = [
+    (
+        text::filters::KIND,
+        &[
+            (text::filters::ANY_KIND, ""),
+            (text::filters::FOLDERS, "folder:"),
+            (text::filters::DOCUMENTS, "kind:document"),
+            (text::filters::PICTURES, "kind:picture"),
+            (text::filters::MUSIC, "kind:music"),
+            (text::filters::VIDEOS, "kind:video"),
+            (text::filters::ARCHIVES, "kind:archive"),
+            (text::filters::PROGRAMS, "kind:program"),
+        ],
+    ),
+    (
+        text::filters::DATE,
+        &[
+            (text::filters::ANY_DATE, ""),
+            (text::filters::TODAY, "dm:today"),
+            (text::filters::YESTERDAY, "dm:yesterday"),
+            (text::filters::WEEK, "dm:week"),
+            (text::filters::MONTH, "dm:month"),
+            (text::filters::YEAR, "dm:year"),
+        ],
+    ),
+    (
+        text::filters::SIZE,
+        &[
+            (text::filters::ANY_SIZE, ""),
+            (text::filters::EMPTY, "size:0"),
+            (text::filters::UNDER_1_MB, "size:<1mb"),
+            (text::filters::OVER_10_MB, "size:>10mb"),
+            (text::filters::OVER_100_MB, "size:>100mb"),
+            (text::filters::OVER_1_GB, "size:>1gb"),
+        ],
+    ),
+];
+
+/// The words that each menu stands for, also when they were typed by hand.
+const BEGINNINGS: [&[&str]; 3] = [&["kind:", "ext:", "file:", "folder:"], &["dm:"], &["size:"]];
+
+impl App {
+    pub fn paint_filters(&self, pen: &Pen, f: &Fonts, r: Rect, top: i32, bottom: i32) {
+        let dp = |n| self.dp(n);
+        let typed = self.typed();
+        let mut buttons = [Rect::default(); 4];
+        let mut right = r.right - dp(SIDE);
+        // from the right, so that they end where the columns end
+        for k in (0..4).rev() {
+            let (name, on) = match MENUS.get(k) {
+                Some(m) => (m.0, words::has(&typed, BEGINNINGS[k])),
+                None => (text::filters::MATCH, words::has(&typed, &MATCH)),
+            };
+            let w = pen.label_width(name, f.button, dp(1));
+            let x = right - w;
+            pen.label(name, f.button, if on { FORE } else { QUIET }, dp(1), x, top, bottom);
+            if on {
+                self.fill(pen.dc, x, bottom - dp(2), right, bottom, 1);
+            }
+            buttons[k] = Rect { left: x - dp(10), top, right: right + dp(10), bottom };
+            right = x - dp(24);
+        }
+        self.filters.set(buttons);
+    }
+
+    /// Opens one of the menus below its name.
+    pub fn filter_menu(&self, k: usize) {
+        if self.page.get() != Page::Search {
+            return;
+        }
+        let mut p = Point { x: self.filters.get()[k].left, y: self.dp(TOP + TOGGLES) + 1 };
+        unsafe { ClientToScreen(self.window.get(), &mut p) };
+        let typed = self.typed();
+        let new = match MENUS.get(k) {
+            Some((_, choices)) => {
+                let any = words::has(&typed, BEGINNINGS[k]);
+                let on = |w: &str| if w.is_empty() { !any } else { words::has_word(&typed, w) };
+                let entries: Vec<(&str, bool)> = choices.iter().map(|c| (c.0, on(c.1))).collect();
+                let n = self.menu(&entries, p.x, p.y);
+                let Some(c) = n.checked_sub(1).and_then(|n| choices.get(n)) else { return self.focus() };
+                words::replace(&typed, BEGINNINGS[k], c.1)
+            }
+            None => {
+                let mut entries = vec![
+                    (text::filters::CAPITALS, words::has_word(&typed, MATCH[0])),
+                    (text::filters::ACCENTS, words::has_word(&typed, MATCH[1])),
+                ];
+                let near = words::has(&typed, &MATCH[2..]);
+                if near || words::can_be_near(&typed) {
+                    entries.push((text::filters::NEAR, near));
+                }
+                let n = self.menu(&entries, p.x, p.y);
+                let Some(on) = n.checked_sub(1).and_then(|n| entries.get(n)).map(|e| e.1) else { return self.focus() };
+                match (n, on) {
+                    (3, true) => words::replace(&typed, &MATCH[2..], ""),
+                    (3, false) => words::make_near(&typed),
+                    (_, true) => words::without(&typed, MATCH[n - 1]),
+                    (_, false) => format!("{} {typed}", MATCH[n - 1]),
+                }
+            }
+        };
+        let e = self.edit.get();
+        unsafe {
+            SetWindowTextW(e, wide(&new).as_ptr());
+            SetFocus(e);
+            // behind it all, so that typing goes on there
+            SendMessageW(e, 0xB1, usize::MAX >> 1, -1);
+        }
+    }
+}
