@@ -128,6 +128,29 @@ fn inside(r: &Rect, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
 
+/// Square corners and a thin border for a window.
+fn square(w: H) {
+    for (what, value) in [(33, 1), (34, LINE)] {
+        unsafe { DwmSetWindowAttribute(w, what, (&value as *const u32).cast(), 4) };
+    }
+}
+
+/// One entry of a menu. It begins the way screen readers expect it for menus that are drawn by the program.
+#[repr(C)]
+struct MenuEntry {
+    sign: u32,
+    len: u32,
+    text: *const u16,
+}
+
+impl MenuEntry {
+    fn text(&self) -> &[u16] {
+        unsafe { std::slice::from_raw_parts(self.text, self.len as usize) }
+    }
+}
+
+const OF_A_MENU: u32 = 1;
+
 fn down(key: i32) -> bool {
     unsafe { GetKeyState(key) < 0 }
 }
@@ -653,12 +676,16 @@ impl App {
 
     /// Entries are (text, chosen); an empty text is a line.
     fn menu(&self, entries: &[(&str, bool)], x: i32, y: i32) -> usize {
+        let texts: Vec<Vec<u16>> =
+            entries.iter().map(|(t, on)| utf16(&if *on { format!("{t}  •") } else { t.to_string() })).collect();
+        let items: Vec<MenuEntry> =
+            texts.iter().map(|t| MenuEntry { sign: 0xAA0D_F00D, len: t.len() as u32, text: t.as_ptr() }).collect();
         unsafe {
             let m = CreatePopupMenu();
-            for (i, (t, on)) in entries.iter().enumerate() {
-                let flags = if t.is_empty() { 0x800 } else if *on { 8 } else { 0 };
-                let t = if *on { format!("{t}  •") } else { t.to_string() };
-                AppendMenuW(m, flags, i + 1, wide(&t).as_ptr());
+            for (i, e) in items.iter().enumerate() {
+                const DRAWN_BY_US: u32 = 0x100;
+                let line = if e.len == 0 { 0x800 } else { 0 };
+                AppendMenuW(m, DRAWN_BY_US | line, i + 1, (e as *const MenuEntry).cast());
             }
             let info = MenuInfo {
                 size: std::mem::size_of::<MenuInfo>() as u32,
@@ -675,6 +702,43 @@ impl App {
             DestroyMenu(m);
             n as usize
         }
+    }
+
+    fn measure_entry(&self, m: &mut MeasureItem) {
+        let Some(f) = self.fonts.get() else { return };
+        // SAFETY: `menu` keeps its entries until the menu is closed
+        let t = unsafe { (*(m.data as *const MenuEntry)).text() };
+        if t.is_empty() {
+            m.height = self.dp(9) as u32;
+            return;
+        }
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            SelectObject(dc, f.name);
+            // Windows adds the width of a check mark by itself
+            const CHECK_MARK: i32 = 71;
+            let extra = GetSystemMetricsForDpi(CHECK_MARK, self.dpi.get() as u32);
+            m.width = (Pen { dc }.width(t) + 2 * self.dp(SIDE) - extra).max(0) as u32;
+            m.height = self.dp(ROW) as u32;
+            DeleteDC(dc);
+        }
+    }
+
+    fn paint_entry(&self, d: &DrawItem) {
+        let Some(f) = self.fonts.get() else { return };
+        // SAFETY: as in `measure_entry`
+        let t = unsafe { (*(d.data as *const MenuEntry)).text() };
+        let r = d.rect;
+        let under_mouse = d.state & 1 != 0 && !t.is_empty();
+        self.fill(d.dc, r.left, r.top, r.right, r.bottom, if under_mouse { 4 } else { 0 });
+        if t.is_empty() {
+            let y = (r.top + r.bottom) / 2;
+            self.fill(d.dc, r.left, y, r.right, y + 1, 3);
+            return;
+        }
+        unsafe { SetBkMode(d.dc, 1) };
+        let left = r.left + self.dp(SIDE);
+        Pen { dc: d.dc }.runs(&[(t.to_vec(), f.name, FORE)], left, r.right - left, r.top, r.bottom);
     }
 
     fn main_menu(&self, x: i32, y: i32) {
@@ -1001,11 +1065,9 @@ impl App {
         self.window.set(w);
         unsafe {
             self.dpi.set(GetDpiForWindow(w) as i32);
-            let on = 1i32;
-            let set = |a: u32, v: u32| DwmSetWindowAttribute(w, a, (&v as *const u32).cast(), 4);
-            set(20, on as u32); // dark frame
-            set(33, 1); // square corners
-            set(34, LINE); // border
+            let dark = 1u32;
+            DwmSetWindowAttribute(w, 20, (&dark as *const u32).cast(), 4);
+            square(w);
             AllowDarkModeForWindow(w, 1);
 
             let instance = GetModuleHandleW(null());
@@ -1173,8 +1235,12 @@ impl App {
                     let i = &mut *(l as *mut MinMax);
                     i.min_track = Point { x: self.dp(640), y: self.dp(320) };
                 }
+                0x2B if (*(l as *const DrawItem)).kind == OF_A_MENU => self.paint_entry(&*(l as *const DrawItem)),
                 0x2B => self.paint_row(&*(l as *const DrawItem)),
+                0x2C if (*(l as *const MeasureItem)).kind == OF_A_MENU => self.measure_entry(&mut *(l as *mut MeasureItem)),
                 0x2C => (*(l as *mut MeasureItem)).height = self.dp(ROW) as u32,
+                // a menu of ours has opened, `l` is its window: square corners and a thin line like the rest
+                0x121 if w == 2 => square(l as H),
                 0x4E => self.notify(l),
                 // no frame of Windows: the whole window is ours
                 0x83 if w != 0 => {}
