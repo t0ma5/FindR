@@ -1,0 +1,4 @@
+[
+  { "file": "pictures/names.png", "show": [{ "window": "demo-names.png", "caption": "Names" }] },
+  { "file": "pictures/inside.png", "show": [{ "window": "demo-inside.png", "caption": "Inside documents" }] }
+]

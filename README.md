@@ -2,55 +2,53 @@
 
 FindR finds files and folders by name on Windows. Press a keyboard shortcut, type, and the matching files show up while you type. Simple, light and Rust(y). The project was born as an alternative to Everything by [voidtools](https://www.voidtools.com/).
 
+![FindR's dark window: the word "lisbon" is typed, and 12 photos, videos, documents and folders with that word are listed](docs/pictures/names.png)
+
+## What it does
+
+- **Fast.** New results appear with every key press, in less than 10 milliseconds for most searches over 1.2 million names.
+- **Small.** One program file of 1.5 MB. It uses about 90 MB of memory for 1.2 million names, and less when you leave out folders.
+- **Forgiving.** `cafe` finds `Cafés`, and `cute cat` finds `cute-cat.jpg` and `cat_cute.png`.
+- **Always up to date.** New, renamed and deleted files show up at once.
+- **Looks inside files** when you ask for it: text in documents, names in archives, artists of songs, cameras of photos.
+- **Private.** Nothing is sent over the internet.
+
+![FindR searches inside documents: the words "rye sourdough" are found in Word, text, PDF and e-book files](docs/pictures/inside.png)
+
 ## Install
 
-Get `findr-arm64.exe` or `findr-x64.exe` from the [releases](https://github.com/t0ma5/FindR/releases), start it and choose "Install". Windows asks for admin rights once. FindR then starts with Windows and waits for Ctrl+Space. Both can be changed in the settings.
+FindR is made for Windows 11, on ARM64 and x64. So far it is in daily use only on ARM64. On x64 it passes its automatic tests, and Windows 10 is not tested.
 
-The program is not signed, so Windows may warn before it starts.
+There is no release yet. When there is one, get `findr-arm64.exe` or `findr-x64.exe` from the [releases](https://github.com/t0ma5/FindR/releases), start it and choose "Install". Until then you can [build it yourself](#building).
+
+Windows asks for admin rights once, [for a small service](#why-it-needs-a-service). FindR then starts with Windows and waits for Ctrl+Space. The program is not signed, so Windows may warn before it starts.
 
 To update, start the newer file: it offers to take the place of the old one. To remove FindR, use the list of installed apps in the Windows settings. Your FindR settings stay.
 
-## Status
+## Use
 
-Young. Not done yet: the full right-click menu of Windows, a portable version, and testing with a screen reader.
+1. Press Ctrl+Space and type a part of the name.
+2. Move with the arrow keys and press Enter to open the file. The window closes by itself.
+3. Narrow it down with the menus **Kind**, **Date**, **Size** and **Match**. They write [search words](#search-words) into the field, so you can see and change them.
 
-The plan and the measurements so far are in [PLAN.md](PLAN.md).
+### Keys
 
-## Why it needs a service
-
-FindR reads the list of files straight from the NTFS file table. That is fast, but Windows allows it only with admin rights.
-
-The window itself must not run as admin, because then every file you open from it would run as admin too. So a small Windows service reads the file table and sends names, sizes and dates to the window. The window runs as a normal program. Installing the service needs admin rights once: FindR offers it when it starts.
-
-The service reads only built-in NTFS drives. Other places can be added in the settings. The window reads those itself, with your own rights, so they need no service.
-
-## Settings
-
-Open the menu (the three dots) and choose "Settings". The lists there are empty until you add something.
-
-- **Shortcut.** The keys that open FindR. If another program already uses them, FindR says so.
-- **Close after opening a file.** On at first. Only the window closes, FindR stays ready.
-- **Start with Windows.** Without a window, so that the shortcut works at once.
-- **Left out.** Folders that are not found, with everything in them. This saves memory, too.
-- **More places.** Folders or whole drives on USB, network and encrypted drives. FindR reads them once and then watches them for changes. When a drive goes away, its names are dropped, and when it comes back, it is read again. Some drives don't tell when files change: for those, "Read them again every night" reads all added folders again at 3:00. This switch shows up once a folder is added.
-- **File lists.** FindR's own `.findr` lists, and `.efu` lists from Everything, for drives that are not connected. What they hold is marked "Offline" and can't be renamed or deleted. FindR reads a list again when its file changes.
-- **Open settings file.** All of this is in one small text file, which can also be changed by hand. Changes made there count when this page is opened again.
-- **About.** The version, and links to the latest release and the source code.
-
-What you remove from a list can be brought back with Undo for 5 seconds.
-
-The lines in the settings file:
-
-| Line | Does |
+| Key | Does |
 |---|---|
-| `shortcut = Ctrl+Space` | The keys that open FindR |
-| `close = no` | Keeps the window open after a file was opened |
-| `exclude = C:\Windows` | Leaves out a folder. One line for each folder |
-| `folder = E:\Photos` | Adds a folder or drive. One line for each |
-| `list = C:\Lists\old disk.findr` | Adds a file list. One line for each |
-| `daily = yes` | Reads the added folders again every night at 3:00 |
-
-FindR can hold 15 places: built-in drives, added folders and file lists together. A file list counts once for each drive in it.
+| Ctrl+Space | Show the window |
+| Down, Up, Page up, Page down | Move in the list without leaving the search field |
+| Ctrl+1, Ctrl+2 | Switch "Inside documents" and "Inside archives" |
+| Ctrl+3 to Ctrl+6 | Open the menus Kind, Date, Size and Match |
+| Tab | Go to the next field or the list. In the list, Shift and Ctrl select several |
+| Enter | Open |
+| Ctrl+Enter | Show in folder |
+| Ctrl+Shift+C | Copy the full path |
+| Ctrl+C in the list | Copy the files |
+| F2 | Rename. Enter keeps the new name, Esc the old one |
+| Ctrl+Z in the list | Undo the renaming, as long as "Undo" is shown (5 seconds) |
+| Delete in the list | Move to the recycle bin. For several items FindR asks first |
+| Ctrl+S | Save the results |
+| Esc | Hide the window. On the Settings page: go back |
 
 ## Search words
 
@@ -102,24 +100,36 @@ What files say about themselves can be searched without a button:
 
 Not read: archives inside archives, scanned pages without text, files with a password, and cloud files that are not on this PC. FindR says how many files it could not read. A separate process with few rights opens the files. It ends when the window closes, and nothing of what it reads is saved.
 
-## Keys
+## Settings
 
-| Key | Does |
+Open the menu (the three dots) and choose "Settings". The lists there are empty until you add something.
+
+- **Shortcut.** The keys that open FindR. If another program already uses them, FindR says so.
+- **Close after opening a file.** On at first. Only the window closes, FindR stays ready.
+- **Start with Windows.** Without a window, so that the shortcut works at once.
+- **Left out.** Folders that are not found, with everything in them. This saves memory, too.
+- **More places.** Folders or whole drives on USB, network and encrypted drives. FindR reads them once and then watches them for changes. When a drive goes away, its names are dropped, and when it comes back, it is read again. Some drives don't tell when files change: for those, "Read them again every night" reads all added folders again at 3:00. This switch shows up once a folder is added.
+- **File lists.** FindR's own `.findr` lists, and `.efu` lists from Everything, for drives that are not connected. What they hold is marked "Offline" and can't be renamed or deleted. FindR reads a list again when its file changes.
+- **Open settings file.** All of this is in one small text file, which can also be changed by hand. Changes made there count when this page is opened again.
+- **About.** The version, and links to the latest release and the source code.
+
+What you remove from a list can be brought back with Undo for 5 seconds.
+
+<details>
+<summary>The settings file</summary>
+
+| Line | Does |
 |---|---|
-| Ctrl+Space | Show the window |
-| Down, Up, Page up, Page down | Move in the list without leaving the search field |
-| Ctrl+1, Ctrl+2 | Switch "Inside documents" and "Inside archives" |
-| Ctrl+3 to Ctrl+6 | Open the menus Kind, Date, Size and Match |
-| Tab | Go to the next field or the list. In the list, Shift and Ctrl select several |
-| Enter | Open |
-| Ctrl+Enter | Show in folder |
-| Ctrl+Shift+C | Copy the full path |
-| Ctrl+C in the list | Copy the files |
-| F2 | Rename. Enter keeps the new name, Esc the old one |
-| Ctrl+Z in the list | Undo the renaming, as long as "Undo" is shown (5 seconds) |
-| Delete in the list | Move to the recycle bin. For several items FindR asks first |
-| Ctrl+S | Save the results |
-| Esc | Hide the window. On the Settings page: go back |
+| `shortcut = Ctrl+Space` | The keys that open FindR |
+| `close = no` | Keeps the window open after a file was opened |
+| `exclude = C:\Windows` | Leaves out a folder. One line for each folder |
+| `folder = E:\Photos` | Adds a folder or drive. One line for each |
+| `list = C:\Lists\old disk.findr` | Adds a file list. One line for each |
+| `daily = yes` | Reads the added folders again every night at 3:00 |
+
+</details>
+
+FindR can hold 15 places: built-in drives, added folders and file lists together. A file list counts once for each drive in it.
 
 ## Saving results
 
@@ -140,6 +150,20 @@ If some of the names come from a folder you added, FindR warns first: on an encr
 - It doesn't look for updates by itself. "Check for updates" in the settings opens the release page in your browser.
 - The list of your files is kept in memory only. It is written to disk only when you save results.
 - The app writes one file by itself: its settings, a small text file at `%APPDATA%\FindR\settings.txt`. The folders and file lists you choose in the settings are named in it.
+
+## Why it needs a service
+
+FindR reads the list of files straight from the NTFS file table. That is fast, but Windows allows it only with admin rights.
+
+The window itself must not run as admin, because then every file you open from it would run as admin too. So a small Windows service reads the file table and sends names, sizes and dates to the window. The window runs as a normal program. Installing the service needs admin rights once: FindR offers it when it starts.
+
+The service reads only built-in NTFS drives. Other places can be added in the settings. The window reads those itself, with your own rights, so they need no service.
+
+## Status
+
+Young. Not done yet: the full right-click menu of Windows, a portable version, and testing with a screen reader.
+
+The plan and all measurements are in [PLAN.md](PLAN.md).
 
 ## Building
 
