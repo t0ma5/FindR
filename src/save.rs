@@ -14,7 +14,9 @@ pub enum Kind {
 pub struct Item {
     pub name: String,
     pub folder: String,
-    pub size: Option<u64>, // None for folders
+    pub dir: bool,
+    /// None when it is not known: a folder inside an archive.
+    pub size: Option<u64>,
     /// Seconds since 1970, 0 when unknown.
     pub mtime: u32,
 }
@@ -97,7 +99,8 @@ pub fn write(
                     0 => String::new(),
                     t => ((t as u64 + 11_644_473_600) * 10_000_000).to_string(),
                 };
-                let (size, attributes) = i.size.map_or((String::new(), 16), |b| (b.to_string(), 32));
+                let size = i.size.map_or(String::new(), |b| b.to_string());
+                let attributes = if i.dir { 16 } else { 32 };
                 write!(out, "{},{size},{time},,{attributes}\r\n", quoted(path(&i).trim_end_matches('\\')))?;
             }
         }
@@ -110,12 +113,16 @@ mod tests {
     use super::*;
 
     fn items() -> impl Iterator<Item = Item> {
-        let i = |name: &str, folder: &str, size, mtime| Item { name: name.into(), folder: folder.into(), size, mtime };
+        let i = |name: &str, folder: &str, dir: bool, size: Option<u64>, mtime: u32| {
+            Item { name: name.into(), folder: folder.into(), dir, size, mtime }
+        };
         vec![
-            i("a \"b\", c.txt", "E:\\x", Some(5), 1_700_000_000),
-            i("x", "E:", None, 0),
-            i("E:", "", None, 0),
-            i("=<1>&.txt", "E:\\x", Some(0), 1),
+            i("a \"b\", c.txt", "E:\\x", false, Some(5), 1_700_000_000),
+            // the list doesn't hold all that is in these two
+            i("x", "E:", true, Some(9), 0),
+            i("y", "E:", true, Some(2), 0),
+            i("E:", "", true, None, 0),
+            i("=<1>&.txt", "E:\\x", false, Some(0), 1),
         ]
         .into_iter()
     }
@@ -128,10 +135,15 @@ mod tests {
 
     #[test]
     fn all_kinds() {
-        assert_eq!(text(Kind::Txt), "E:\\x\\a \"b\", c.txt\r\nE:\\x\r\nE:\\\r\nE:\\x\\=<1>&.txt\r\n");
+        assert_eq!(text(Kind::Txt), "E:\\x\\a \"b\", c.txt\r\nE:\\x\r\nE:\\y\r\nE:\\\r\nE:\\x\\=<1>&.txt\r\n");
         let csv = text(Kind::Csv);
         assert!(csv.contains("\"a \"\"b\"\", c.txt\";\"E:\\x\";5;1700000000\r\n") && csv.contains("\"'=<1>&.txt\""));
-        assert!(text(Kind::Html).contains("<td>=&lt;1&gt;&amp;.txt<td>E:\\x<td class=\"n\">0<td>1\n"));
+        assert!(csv.contains("\"x\";\"E:\";9;0\r\n") && csv.contains("\"E:\";\"\";;0\r\n"));
+        let html = text(Kind::Html);
+        assert!(html.contains("<td>=&lt;1&gt;&amp;.txt<td>E:\\x<td class=\"n\">0<td>1\n"));
+        assert!(html.contains("<td>x<td>E:<td class=\"n\">9<td>0\n") && html.contains("<td>E:<td><td class=\"n\"><td>0\n"));
+        let list = text(Kind::List);
+        assert!(list.contains("\"E:\\x\",9,,,16\r\n") && list.contains("\"E:\",,,,16\r\n") && list.contains(".txt\",5,"));
         assert_eq!((Kind::of("D:\\a.b\\r.CSV"), Kind::of("r.doc")), (Some(Kind::Csv), None));
     }
 
@@ -141,8 +153,14 @@ mod tests {
         let mut p: Vec<_> = (0..x[0].len()).map(|i| (x[0].path(i), x[0].size(i), x[0].is_dir(i))).collect();
         p.sort();
         let s = |t: &str| t.as_bytes().to_vec();
-        let want =
-            [(s("E:"), 5, true), (s("E:\\x"), 5, true), (s("E:\\x\\=<1>&.txt"), 0, false), (s("E:\\x\\a \"b\", c.txt"), 5, false)];
+        // a folder keeps its size from the list, and the drive has what its folders have
+        let want = [
+            (s("E:"), 11, true),
+            (s("E:\\x"), 9, true),
+            (s("E:\\x\\=<1>&.txt"), 0, false),
+            (s("E:\\x\\a \"b\", c.txt"), 5, false),
+            (s("E:\\y"), 2, true),
+        ];
         assert_eq!(p, want);
     }
 }
