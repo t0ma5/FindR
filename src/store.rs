@@ -237,6 +237,9 @@ impl Store {
         let Some(d) = self.drives.iter().position(|x| x.source == source) else { return Vec::new() };
         let mut slots = Vec::new();
         f(&mut self.drives[d], &mut slots);
+        // a folder is named once for each file that changed below it
+        slots.sort_unstable();
+        slots.dedup();
         let ids: Vec<Id> = slots.into_iter().map(|s| Id::new(d, s as usize)).collect();
         if self.ready {
             self.touched.extend_from_slice(&ids);
@@ -255,6 +258,10 @@ impl Store {
         let mut any = false;
         for (d, x) in self.drives.iter_mut().enumerate().filter(|d| d.1.sums_are_old()) {
             x.refresh();
+            // mostly they followed each change by themselves, and only the folders had to be looked at
+            if !x.sums_are_old() {
+                continue;
+            }
             let mut slots = Vec::new();
             x.add_up(&mut slots);
             any |= !slots.is_empty();
@@ -643,7 +650,8 @@ mod tests {
         assert!(!s.is_at(old, paths[0]));
         let again = s.find_paths_among(&paths, &new);
         assert!(again[0].is_some_and(|id| id != old && s.is_at(id, paths[0])) && again[5].is_some());
-        assert_eq!(again.iter().flatten().count(), 2);
+        // the drive is among what changed, too: it has another size now
+        assert!(again[3].is_some() && again.iter().flatten().count() == 3);
         assert_eq!(s.find_paths(&paths)[0], again[0]);
         assert!(s.find_paths_among(&paths, &[Id::new(9, 1), Id::new(0, 1 << 20)]).iter().all(Option::is_none));
     }
@@ -675,6 +683,51 @@ mod tests {
                     })
                     .collect();
                 s.apply("D:", &states);
+            }
+        }
+    }
+
+    /// Folders change their size with the files below them, at once or when all is added up: either way each one
+    /// must get to its new place in the order by size.
+    #[test]
+    fn order_by_size_holds_while_folders_grow() {
+        let mut r = fake::Rng(5);
+        let mut items: Vec<(u32, u32, String, bool)> = Vec::new();
+        for d in 24..124u32 {
+            let up = if d == 24 { 5 } else { 24 + r.below(d as usize - 24) as u32 };
+            items.push((d, up, format!("d{d}"), true));
+        }
+        items.extend((200..2200u32).map(|f: u32| (f, 24 + r.below(100) as u32, format!("f{f}"), false)));
+        let mut s = Store::new();
+        s.put("C:", vec![Index::build(fake::volume(&items), "C:", &[])]);
+        let q = Query::parse("*");
+        for round in 0..150u32 {
+            let rows = s.find(&q, if round % 10 == 9 { Sort::Date } else { Sort::Size });
+            assert_eq!(rows.len(), s.len());
+            if round % 10 != 9 {
+                let ordered = rows.windows(2).all(|w: &[Id]| compare(&s.drives, Sort::Size, w[0], w[1]) == Ordering::Less);
+                assert!(ordered, "round {round}");
+            }
+            let mut states: Vec<State> = (0..20)
+                .map(|_| {
+                    let f = 200 + r.below(2100) as u32;
+                    let size = if r.below(8) == 0 { 5_000_000_000 } else { r.below(1_000_000) as u64 };
+                    let names = if r.below(5) == 0 { vec![] } else { vec![(24 + r.below(100) as u32, format!("f{f}").into_bytes())] };
+                    State { rec: f, dir: false, size, mtime: 1, names }
+                })
+                .collect();
+            // a new folder with a file in it, or a folder that moves
+            match r.below(4) {
+                0 => {
+                    states.push(State { rec: 3000 + round, dir: true, size: 0, mtime: 1, names: vec![(24 + r.below(100) as u32, b"new".to_vec())] });
+                    states.push(State { rec: 4000 + round, dir: false, size: 77, mtime: 1, names: vec![(3000 + round, b"in it".to_vec())] });
+                }
+                1 => states.push(State { rec: 25 + r.below(99) as u32, dir: true, size: 0, mtime: 1, names: vec![(24, format!("m{round}").into_bytes())] }),
+                _ => {}
+            }
+            s.apply("C:", &states);
+            if r.below(3) > 0 {
+                s.add_up();
             }
         }
     }

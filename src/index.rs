@@ -440,12 +440,17 @@ impl Index {
             && !old.is_empty()
             && self.dirs.has(old.start) == s.dir
             && old.clone().zip(&keep).all(|(i, (p, n))| self.parent[i] == *p && self.names.get(i) == &n[..]);
+        // The sizes of the folders fit now, so they can follow this change alone. Not where a list gave sizes: there
+        // a folder is not simply the sum of its files.
+        let exact = !self.sums_old && self.given.is_empty();
         if same {
+            if !s.dir {
+                self.add_above(old.clone(), s.size.wrapping_sub(self.size(old.start)), touched);
+            }
             for i in old {
                 // that of a folder is added up from the files in it
                 let size = if s.dir { self.size(i) } else { s.size };
                 if self.size(i) != size || self.mtime[i] != s.mtime {
-                    self.sums_old |= self.size(i) != size;
                     self.set_size(i as u32, size);
                     self.mtime[i] = s.mtime;
                     touched.push(i as u32);
@@ -453,7 +458,18 @@ impl Index {
             }
             return;
         }
-        self.sums_old = true;
+        let was_dir = !old.is_empty() && self.dirs.has(old.start);
+        if !s.dir && !was_dir {
+            // a file goes from the folders it was in, and comes to its new ones further down
+            if !old.is_empty() {
+                self.add_above(old.clone(), self.size(old.start).wrapping_neg(), touched);
+            }
+        } else if old.is_empty() || was_dir && keep.is_empty() && self.size(old.start) == 0 {
+            // A folder that is new, or gone with nothing in it, changes no size. Whether it took something out of
+            // reach, or brought something into it, shows in `refresh`.
+        } else {
+            self.sums_old = true;
+        }
         // a folder with a new name or place: what it holds came along
         let size = if !s.dir { s.size } else if old.is_empty() { 0 } else { self.size(old.start) };
         if !old.is_empty() {
@@ -467,9 +483,40 @@ impl Index {
             }
         }
         let mut tmp = (Vec::new(), Vec::new());
+        let first = self.len();
         for (p, n) in keep {
             touched.push(self.len() as u32);
             self.append(rec, *p, n, s.dir, size, s.mtime, &mut tmp);
+        }
+        if !s.dir && !was_dir {
+            self.add_above(first..self.len(), size, touched);
+        }
+        self.sums_old |= !exact;
+    }
+
+    /// Adds `n` to the size of each folder above a file, so that a full `add_up` isn't needed. A file with several
+    /// names counts once in a folder that lies above more than one of them. The changed folders go to `touched`.
+    fn add_above(&mut self, names: std::ops::Range<usize>, n: u64, touched: &mut Vec<u32>) {
+        if n == 0 || self.sums_old || !self.given.is_empty() {
+            self.sums_old |= n != 0;
+            return;
+        }
+        let mut folders: Vec<u32> = Vec::new();
+        for i in names.filter(|&i: &usize| self.visible.has(i)) {
+            let mut at = i;
+            while let Some(up) = self.above(at).filter(|&up: &usize| !folders.contains(&(up as u32))) {
+                folders.push(up as u32);
+                at = up;
+            }
+            // deeper than any path can be: something is wrong, and the full way sets it right
+            if folders.len() > 1 << 16 {
+                self.sums_old = true;
+                return;
+            }
+        }
+        for f in folders {
+            self.set_size(f, self.size(f as usize).wrapping_add(n));
+            touched.push(f);
         }
     }
 
@@ -608,12 +655,14 @@ impl Index {
         self.dir_order = order;
         self.reached = reached;
         self.visible = visible;
+        // folders came, went or moved, and with them what is in reach: the sizes are added up anew
+        self.sums_old = true;
         true
     }
 
-    /// The folders have changed sizes since `add_up`.
+    /// The sizes of folders may not fit any more. Sure only after `refresh`.
     pub fn sums_are_old(&self) -> bool {
-        self.sums_old
+        self.sums_old || self.stale
     }
 
     /// Gives each folder the size of all files in it, also deeper ones. The folder order must be up to date. Folders
@@ -1085,19 +1134,69 @@ mod tests {
         assert!(!x.sums_are_old());
         x.apply(&State { rec: 31, ..Default::default() }, &mut t);
         x.apply(&State { rec: 32, size: 6_000_000_000, mtime: 1, names: vec![(50, b"big".to_vec())], dir: false }, &mut t);
+        // files that come and go take the folders above along: C: and Z, each told twice
+        assert!(!x.sums_are_old());
+        assert_eq!(sizes(&x), [30 + 6_000_000, 30, 30, 30, 30 + 6_000_000, 0]);
+        let folders = t.iter().filter(|&&i: &&u32| x.is_dir(i as usize)).count();
+        assert_eq!((t.len(), folders), (7, 6));
+        // a folder that moves doesn't: C goes into Z, which holds the other name of 30 already
+        x.apply(&state(43, true, &[(50, "C")]), &mut t);
         assert!(x.sums_are_old());
         x.refresh();
-        t.clear();
         x.add_up(&mut t);
-        assert_eq!(sizes(&x), [30 + 6_000_000, 30, 30, 30, 30 + 6_000_000, 0]);
-        assert_eq!(t.len(), 4);
+        // C:, A, B, Z, C, empty
+        assert_eq!(sizes(&x), [30 + 6_000_000, 30, 30, 30 + 6_000_000, 30, 0]);
         x.apply(&State { rec: 32, ..Default::default() }, &mut t);
-        x.refresh();
-        x.add_up(&mut t);
+        assert!(!x.sums_are_old());
         assert_eq!(sizes(&x), [30, 30, 30, 30, 30, 0]);
     }
 
-    /// Files with up to four names come, go and change folders: each counts once in every folder above it.
+    /// Brings folders and sizes up to date the way the store does. True when all sizes had to be added up anew.
+    fn settle(x: &mut Index, touched: &mut Vec<u32>) -> bool {
+        x.refresh();
+        let all = x.sums_are_old();
+        if all {
+            x.add_up(touched);
+        }
+        all
+    }
+
+    /// Sizes of the folders in reach, by record.
+    fn folder_sizes(x: &Index) -> BTreeMap<u32, u64> {
+        (0..x.len()).filter(|&i: &usize| x.visible.has(i) && x.is_dir(i)).map(|i: usize| (x.rec[i], x.size(i))).collect()
+    }
+
+    /// An index that took changes one by one is like one that was read anew: the same names in reach with the same
+    /// sizes and dates, the same folders in the folder order, each after the one it is in. And each folder that has
+    /// another size than `before` was told.
+    fn like_fresh(x: &Index, fresh: &Index, before: &BTreeMap<u32, u64>, touched: &[u32], what: &str) {
+        let list = |x: &Index| {
+            let mut v: Vec<_> = (0..x.len())
+                .filter(|&i: &usize| x.visible.has(i))
+                .map(|i: usize| (x.path(i), x.size(i), x.mtime[i], x.is_dir(i), x.search_name(i).to_vec()))
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(list(x), list(fresh), "{what}");
+        let order = |x: &Index| {
+            for (k, &d) in x.dir_order.iter().enumerate() {
+                let up = x.above(d as usize);
+                assert!(x.visible.has(d as usize) && up.is_none_or(|u: usize| x.dir_order[..k].contains(&(u as u32))), "{what}");
+            }
+            let mut v: Vec<Vec<u8>> = x.dir_order.iter().map(|&d: &u32| x.path(d as usize)).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(order(x), order(fresh), "{what}");
+        for i in (0..x.len()).filter(|&i: &usize| x.visible.has(i) && x.is_dir(i)) {
+            let told = before.get(&x.rec[i]) == Some(&x.size(i)) || touched.contains(&(i as u32));
+            assert!(told, "{what}: not told {}", String::from_utf8_lossy(&x.path(i)));
+        }
+    }
+
+    /// Files with up to four names come, go, grow and change folders: each counts once in every folder above it, and
+    /// the folders follow without all sizes being added up anew.
     #[test]
     fn several_names_add_up_once() {
         use std::collections::BTreeSet;
@@ -1105,28 +1204,25 @@ mod tests {
         let up = |d: u32, r: &mut fake::Rng| if d < 27 { ROOT } else { 24 + r.below(d as usize - 24) as u32 };
         let folders: Vec<_> = (24..64u32).map(|d: u32| it(d, up(d, &mut r), &format!("d{d}"), true)).collect();
         let mut x = Index::build(fake::volume(&folders), "C:", &[]);
-        let mut truth: BTreeMap<u32, Vec<(u32, String)>> = BTreeMap::new();
+        // size and names of each file
+        let mut truth: BTreeMap<u32, (u64, Vec<(u32, String)>)> = BTreeMap::new();
         let mut t = Vec::new();
-        let sizes = |x: &Index| {
-            let dirs = (0..x.len()).filter(|&i: &usize| x.visible.has(i) && x.is_dir(i));
-            let mut v: Vec<(Vec<u8>, u64)> = dirs.map(|i: usize| (x.path(i), x.size(i))).collect();
-            v.sort();
-            v
-        };
+        let mut anew = 0;
         for round in 0..60 {
+            let before = folder_sizes(&x);
             for _ in 0..40 {
                 let rec = 100 + r.below(300) as u32;
-                let names: Vec<(u32, String)> =
-                    (0..r.below(5)).map(|k: usize| (24 + r.below(40) as u32, format!("f{rec}_{k}"))).collect();
+                // now and then only the size changes
+                let names: Vec<(u32, String)> = match truth.get(&rec) {
+                    Some(old) if r.below(3) == 0 => old.1.clone(),
+                    _ => (0..r.below(5)).map(|k: usize| (24 + r.below(40) as u32, format!("f{rec}_{k}"))).collect(),
+                };
+                let size = if r.below(20) == 0 { 5_000_000_000 } else { r.below(100_000) as u64 };
                 let s = state(rec, false, &names.iter().map(|n: &(u32, String)| (n.0, n.1.as_str())).collect::<Vec<_>>());
-                x.apply(&State { size: rec as u64 * 1000, ..s }, &mut t);
-                truth.insert(rec, names);
+                x.apply(&State { size, mtime: fake::date(rec), ..s }, &mut t);
+                truth.insert(rec, (size, names));
             }
-            x.refresh();
-            x.add_up(&mut t);
-            if round % 9 == 8 {
-                x.compact();
-            }
+            anew += settle(&mut x, &mut t) as usize;
             // by hand: the files below each folder, each once
             let mut below: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
             for i in (0..x.len()).filter(|&i: &usize| x.visible.has(i) && !x.is_dir(i)) {
@@ -1137,14 +1233,28 @@ mod tests {
                 }
             }
             for i in (0..x.len()).filter(|&i: &usize| x.visible.has(i) && x.is_dir(i)) {
-                let sum: u64 = below.get(&i).map_or(0, |b: &BTreeSet<u32>| b.iter().map(|&f: &u32| f as u64 * 1000).sum());
+                let sum: u64 = below.get(&i).map_or(0, |b: &BTreeSet<u32>| b.iter().map(|f: &u32| truth[f].0).sum());
                 assert_eq!(x.size(i), sum, "round {round}, {}", String::from_utf8_lossy(&x.path(i)));
             }
             // and as a fresh one has them
-            let files = truth.iter().flat_map(|(f, names)| names.iter().map(|n: &(u32, String)| it(*f, n.0, &n.1, false)));
+            let files = truth.iter().flat_map(|(f, t): (&u32, &(u64, Vec<(u32, String)>))| {
+                t.1.iter().map(|n: &(u32, String)| it(*f, n.0, &n.1, false))
+            });
             let all: Vec<_> = folders.iter().cloned().chain(files).collect();
-            assert_eq!(sizes(&x), sizes(&Index::build(fake::volume(&all), "C:", &[])), "round {round}");
+            let mut raw = fake::volume(&all);
+            for (f, t) in &truth {
+                if let Some(s) = raw.size.get_mut(*f as usize) {
+                    *s = t.0;
+                }
+            }
+            like_fresh(&x, &Index::build(raw, "C:", &[]), &before, &t, &format!("round {round}"));
+            t.clear();
+            if round % 9 == 8 {
+                x.compact();
+            }
         }
+        // no folder changed: only after each `compact` everything was added up anew
+        assert_eq!(anew, 6);
     }
 
     #[test]
@@ -1178,41 +1288,49 @@ mod tests {
         assert_eq!((x.size(1), x.size(2)), (5_000_000_000, u32::MAX as u64));
     }
 
-    /// Thousands of random changes must end with the same index as a fresh one.
+    /// Thousands of random changes must end with the same index as a fresh one. In every other round no folder gets
+    /// another name or place; folders only come, and empty ones go.
     #[test]
     fn changes_equal_a_fresh_build() {
         let mut r = fake::Rng(99);
-        let mut truth: BTreeMap<u32, (u32, String, bool)> =
-            fake::items(3000, 5).into_iter().map(|(r, p, n, d)| (r, (p, n, d))).collect();
+        // parent, name, folder?, size
+        type Truth = BTreeMap<u32, (u32, String, bool, u64)>;
+        let mut truth: Truth = fake::items(3000, 5).into_iter().map(|(r, p, n, d)| (r, (p, n, d, r as u64 * 1000))).collect();
         let mut x = Index::build(fake::random(3000, 5), "C:", &[]);
-        let fresh = |t: &BTreeMap<u32, (u32, String, bool)>| {
-            let items: Vec<_> = t.iter().map(|(r, (p, n, d))| (*r, *p, n.clone(), *d)).collect();
-            Index::build(fake::volume(&items), "C:", &[])
-        };
-        let list = |x: &Index| {
-            let mut v: Vec<_> = (0..x.len())
-                .filter(|&i| x.visible.has(i))
-                .map(|i| (x.path(i), x.size(i), x.mtime[i], x.is_dir(i), x.search_name(i).to_vec()))
-                .collect();
-            v.sort();
-            v
+        let fresh = |t: &Truth| {
+            let items: Vec<_> = t.iter().map(|(r, t): (&u32, &(u32, String, bool, u64))| (*r, t.0, t.1.clone(), t.2)).collect();
+            let mut raw = fake::volume(&items);
+            for (r, t) in t {
+                raw.size[*r as usize] = t.3;
+            }
+            Index::build(raw, "C:", &[])
         };
         let mut touched = Vec::new();
+        let mut anew = 0;
         for round in 0..40 {
+            let before = folder_sizes(&x);
+            let calm = round % 2 == 1;
             for _ in 0..200 {
                 let rec = 24 + r.below(5000) as u32;
                 let parent = 24 + r.below(5000) as u32;
-                let is_dir = truth.get(&rec).map_or(r.below(4) == 0, |t| t.2);
-                if r.below(3) == 0 && !is_dir {
+                let known = truth.get(&rec).map(|t: &(u32, String, bool, u64)| t.2);
+                let is_dir = known.unwrap_or(r.below(4) == 0);
+                let empty = !is_dir || !truth.values().any(|t: &(u32, String, bool, u64)| t.0 == rec);
+                if r.below(3) == 0 && known.is_some() && empty {
                     truth.remove(&rec);
                     x.apply(&State { rec, ..Default::default() }, &mut touched);
+                    continue;
+                }
+                if calm && known == Some(true) {
                     continue;
                 }
                 // a folder can't go into itself
                 let mut at = parent;
                 let ok = loop {
                     match truth.get(&at) {
-                        Some((up, _, true)) if at != rec => at = *up,
+                        Some((up, _, true, _)) if at != rec => at = *up,
+                        // now and then a file comes before the folder it is in
+                        None if !is_dir && at == parent && r.below(2) == 0 => break true,
                         _ => break at == ROOT,
                     }
                 };
@@ -1220,27 +1338,26 @@ mod tests {
                     continue;
                 }
                 let name = fake::name(&mut r, is_dir);
-                x.apply(
-                    &State {
-                        rec,
-                        dir: is_dir,
-                        size: rec as u64 * 1000,
-                        mtime: fake::date(rec),
-                        names: vec![(parent, name.clone().into_bytes())],
-                    },
-                    &mut touched,
-                );
-                truth.insert(rec, (parent, name, is_dir));
+                let size = match r.below(30) {
+                    _ if is_dir => 0,
+                    0 => 6_000_000_000,
+                    _ => r.below(1 << 20) as u64,
+                };
+                let names = vec![(parent, name.clone().into_bytes())];
+                x.apply(&State { rec, dir: is_dir, size, mtime: fake::date(rec), names }, &mut touched);
+                truth.insert(rec, (parent, name, is_dir, size));
             }
-            x.refresh();
-            x.add_up(&mut touched);
-            assert_eq!(list(&x), list(&fresh(&truth)), "round {round}");
+            anew += settle(&mut x, &mut touched) as usize;
+            like_fresh(&x, &fresh(&truth), &before, &touched, &format!("round {round}"));
+            touched.clear();
             if round % 7 == 6 {
+                let before = folder_sizes(&x);
                 x.compact();
                 assert_eq!(x.dead_count, 0);
-                assert_eq!(list(&x), list(&fresh(&truth)), "after compact, round {round}");
+                like_fresh(&x, &fresh(&truth), &before, &[], &format!("after compact, round {round}"));
             }
         }
+        assert!(anew > 0);
     }
 
     #[test]
