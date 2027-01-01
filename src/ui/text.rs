@@ -40,8 +40,11 @@ pub const SETTINGS: &str = "Settings";
 pub const QUIT: &str = "Quit FindR";
 
 pub const DRAG_IN_ARCHIVE: &str = "This is inside an archive, so it can't be dragged out";
+pub const NOT_DRAGGED: &str = "This can't be dragged out. Copy and paste works";
 pub const COPIED: &str = "Path copied";
 pub const COPIED_FILES: &str = "Copied";
+pub const COPIED_ONLY_PATHS: &str = "These are too many to copy as files. Their paths were copied";
+pub const NOT_COPIED: &str = "Not copied: another program is using the clipboard. Try again";
 pub const GONE: &str = "It is no longer there";
 pub const NOT_OPENED: &str = "It could not be opened";
 pub const RENAMED: &str = "Renamed";

@@ -342,7 +342,7 @@ impl App {
         let list = self.lines_list.get();
         match (m, w) {
             (0x100, 0x1B) => self.leave_pick(),
-            (0x100, 0x0D) => self.enter_pick(unsafe { SendMessageW(list, 0x100C, usize::MAX, 2) }, down(0x11)),
+            (0x100, 0x0D) => self.enter_pick(unsafe { SendMessageW(list, 0x100C, usize::MAX, 2) }, ctrl_down()),
             (0x100, 0x26 | 0x28 | 0x21 | 0x22) => {
                 unsafe { SendMessageW(list, 0x100, w, 0) };
             }
@@ -361,7 +361,7 @@ impl App {
         let field = self.pick_field.get();
         match (m, w) {
             (0x100, 0x1B) => self.leave_pick(),
-            (0x100, 0x0D) => self.enter_pick(row, down(0x11)),
+            (0x100, 0x0D) => self.enter_pick(row, ctrl_down()),
             (0x100, 0x08) => self.pick_up(),
             (0x100, 0x09) => unsafe {
                 SetFocus(field);
@@ -369,7 +369,7 @@ impl App {
             // typing goes on in the field
             (0x102, 33..) => unsafe {
                 SetFocus(field);
-                SendMessageW(field, 0xB1, usize::MAX >> 1, -1);
+                SendMessageW(field, 0xB1, END, -1);
                 SendMessageW(field, m, w, 0);
             },
             (0x102, _) => {}

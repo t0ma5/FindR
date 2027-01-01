@@ -14,28 +14,41 @@ pub struct Opened {
 impl App {
     pub fn load_opened(&self) {
         *self.opened.list.borrow_mut() = opened::load().into_iter().map(|p| (p, None)).collect();
-        self.place_opened(true);
+        self.place_opened();
     }
 
-    /// Looks up where the files are in the index now. Programs often save by making a new file with the old name, and
-    /// then it has another place. `all`: also those whose place is known, after the index was numbered anew.
-    pub fn place_opened(&self, all: bool) {
+    /// Looks up where all the files are in the index, after it was numbered anew. This goes through the whole index.
+    pub fn place_opened(&self) {
+        let store = self.store.borrow();
+        let mut list = self.opened.list.borrow_mut();
+        let found = store.find_paths(&list.iter().map(|o: &(String, Option<Id>)| o.0.as_str()).collect::<Vec<&str>>());
+        for (o, id) in list.iter_mut().zip(found) {
+            o.1 = id;
+        }
+    }
+
+    /// Programs often save by making a new file with the old name, and then it has another place: it is among what
+    /// has just changed. A place that is lost stays as it is: a folder that was renamed may get its old name back.
+    pub fn place_new(&self, new: &[Id]) {
         let store = self.store.borrow();
         let mut list = self.opened.list.borrow_mut();
         let lost: Vec<usize> =
-            (0..list.len()).filter(|&i| all || !list[i].1.is_some_and(|id| store.is_at(id, &list[i].0))).collect();
+            (0..list.len()).filter(|&i| !list[i].1.is_some_and(|id| store.is_at(id, &list[i].0))).collect();
         if lost.is_empty() {
             return;
         }
         let paths: Vec<&str> = lost.iter().map(|&i| list[i].0.as_str()).collect();
-        let found = store.find_paths(&paths);
+        let found = store.find_paths_among(&paths, new);
         for (i, id) in lost.into_iter().zip(found) {
-            list[i].1 = id;
+            if id.is_some() {
+                list[i].1 = id;
+            }
         }
     }
 
-    /// Its place is looked up when the window opens the next time.
-    pub fn remember(&self, path: Vec<u8>) {
+    /// `id`: where it was in the index when it was chosen. That may be another file by now, so it only counts if the
+    /// path is still there.
+    pub fn remember(&self, id: Id, path: Vec<u8>) {
         if !self.settings.borrow().remember {
             return;
         }
@@ -47,7 +60,11 @@ impl App {
         let _ = opened::save(&list);
         let old = self.opened.list.take();
         let known = |p: &String| old.iter().find(|o| o.0 == *p).and_then(|o| o.1);
-        let new = list.into_iter().map(|p| (known(&p), p)).map(|(i, p)| (p, i)).collect();
+        let mut new: Vec<(String, Option<Id>)> = list.into_iter().map(|p| (known(&p), p)).map(|(i, p)| (p, i)).collect();
+        // the newest is the first
+        if let Some(first) = new.first_mut().filter(|f: &&mut (String, Option<Id>)| self.store.borrow().is_at(id, &f.0)) {
+            first.1 = Some(id);
+        }
         *self.opened.list.borrow_mut() = new;
     }
 

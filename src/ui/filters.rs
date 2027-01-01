@@ -113,7 +113,7 @@ impl App {
             SetWindowTextW(e, wide(&new).as_ptr());
             SetFocus(e);
             // behind it all, so that typing goes on there
-            SendMessageW(e, 0xB1, usize::MAX >> 1, -1);
+            SendMessageW(e, 0xB1, END, -1);
         }
     }
 }

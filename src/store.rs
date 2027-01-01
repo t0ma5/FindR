@@ -412,6 +412,21 @@ impl Store {
         i < x.len() && !x.is_dead(i) && path.as_bytes().ends_with(x.names.get(i)) && x.path(i) == path.as_bytes()
     }
 
+    /// Its folders lead up to the drive. Not so for a moment when a folder has gone and what was in it is still there:
+    /// then the path is only the end of one.
+    pub fn is_whole(&self, id: Id) -> bool {
+        let x = &self.drives[id.drive()];
+        let mut at = id.slot();
+        for _ in 0..4097 {
+            match x.above(at) {
+                Some(up) => at = up,
+                None => break,
+            }
+        }
+        // the drive itself is its own parent
+        x.by_rec.get(x.parent[at] as usize) == Some(&(at as u32))
+    }
+
     /// Where something stands to a key that was made for this order. The same order as `compare`.
     pub fn against(&self, id: Id, k: &Key, sort: Sort) -> Ordering {
         let (x, i) = (&self.drives[id.drive()], id.slot());

@@ -98,7 +98,7 @@ impl App {
     }
 
     pub fn open_with(&self) {
-        let Some(&id) = self.selected().first() else { return };
+        let Some(&id) = self.chosen().first() else { return };
         if !self.can_open_with(id) {
             return;
         }
@@ -108,18 +108,19 @@ impl App {
         const AND_OPEN_IT: u32 = 4;
         let what = OpenAs { file: p.as_ptr(), class: null(), flags: MAY_BECOME_THE_USUAL_ONE | AND_OPEN_IT };
         // the file may be another one in the list by the time a program is chosen: what is remembered is its path
+        let id = self.outside(id);
         let path = self.store.borrow().path(id);
         let r = self.hold(|| unsafe { SHOpenWithDialog(self.window.get(), &what) });
         const SAID_NO: i32 = 0x8007_04C7u32 as i32;
         match r {
             SAID_NO => {}
-            0.. => self.was_opened(path),
+            0.. => self.was_opened(id, path),
             _ => self.say(text::NOT_OPENED),
         }
     }
 
     pub fn properties(&self) {
-        let Some(&id) = self.selected().first() else { return };
+        let Some(&id) = self.chosen().first() else { return };
         let mut p = self.path(id);
         p.push(0);
         let verb = wide("properties");
@@ -140,7 +141,7 @@ impl App {
     /// Lets the user drop the chosen files on another program or folder. They are copied or linked, never moved: a slip
     /// of the mouse must not take a file away from its place.
     pub fn drag(&self) {
-        let ids = self.selected();
+        let ids = self.chosen();
         if ids.iter().any(|id| id.is_in_archive()) {
             return self.say(text::DRAG_IN_ARCHIVE);
         }
@@ -159,7 +160,11 @@ impl App {
             return;
         }
         self.hold(|| {
-            let Some(data) = data_of(&paths) else { return self.say(text::GONE) };
+            let Some(data) = data_of(&paths) else {
+                // Windows makes no such thing for a path that is too long for it, and for some network places
+                let there = |p: &Vec<u16>| std::path::Path::new(&String::from_utf16_lossy(&p[..p.len() - 1])).exists();
+                return self.say(if paths.iter().all(there) { text::NOT_DRAGGED } else { text::GONE });
+            };
             const COPY_OR_LINK: u32 = 1 | 4;
             let mut done = 0;
             // SAFETY: `data` is ours until it is released
