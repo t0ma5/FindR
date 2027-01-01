@@ -281,6 +281,13 @@ impl App {
         }
     }
 
+    pub fn can_remove(&self, row: isize) -> bool {
+        matches!(
+            self.lines.borrow().get(row as usize).map(Line::act),
+            Some(Act::RemoveExclude(_) | Act::RemoveFolder(_) | Act::RemoveList(_))
+        )
+    }
+
     pub fn press_line(&self, row: isize) {
         let Some(act) = self.lines.borrow().get(row as usize).map(|l| l.act) else { return };
         // the lines may stand for something else now: then nothing happens, and the new ones are shown
@@ -406,7 +413,8 @@ impl App {
         let (r, dc) = (d.rect, d.dc);
         let pen = Pen { dc };
         unsafe { SetBkMode(dc, 1) };
-        let (left, mut right) = (r.left + dp(SIDE), r.right - dp(SIDE));
+        // below the title of the page
+        let (left, mut right) = (r.left + dp(SIDE + 24 + 16 - EDGE), r.right - dp(SIDE - EDGE));
         if l.act == Act::Nothing && self.page.get() == Page::Pick {
             self.fill(dc, r.left, r.top, r.right, r.bottom, 0);
             pen.plain(&l.name, f.name, QUIET, Rect { left, top: r.top, right, bottom: r.bottom });

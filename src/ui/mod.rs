@@ -423,11 +423,10 @@ impl App {
             let high = rows.min(room as i64) as i32;
             SetWindowPos(self.list.get(), null_mut(), self.dp(EDGE), top, width, high, NO_ZORDER_NO_ACTIVATE);
             let page = self.page.get();
-            let wide = (r.right - 2 * self.dp(EDGE)).min(self.dp(720));
             let top = self.dp(TOP) + 1;
             let high = (r.bottom - self.dp(STATUS) - 1 - top).max(0);
             let l = self.lines_list.get();
-            SetWindowPos(l, null_mut(), (r.right - wide) / 2, top, wide, high, NO_ZORDER_NO_ACTIVATE);
+            SetWindowPos(l, null_mut(), self.dp(EDGE), top, width, high, NO_ZORDER_NO_ACTIVATE);
             let show = |h, on| ShowWindow(h, if on { 8 } else { 0 });
             show(self.edit.get(), page == Page::Search);
             show(self.inside.field.get(), page == Page::Search && self.inside.documents.get());
@@ -1367,6 +1366,11 @@ impl App {
     /// For both the field and the list. None: Windows does the rest.
     fn child_message(&self, m: u32, w: usize, l: isize, in_list: bool) -> Option<isize> {
         match m {
+            // whoever clicks somewhere doesn't want to press new keys any more
+            0x201 | 0x204 => {
+                self.end_capture();
+                None
+            }
             // the menu key and Shift+F10, not the mouse
             0x7B if l == -1 && !self.capture.get() => {
                 self.row_menu(true);
@@ -1414,6 +1418,9 @@ impl App {
 
     /// Keys on the settings page. None: Windows does the rest.
     fn lines_message(&self, m: u32, w: usize) -> Option<isize> {
+        if m == 0x201 || m == 0x204 {
+            self.end_capture();
+        }
         if m != 0x100 && m != 0x104 && m != 0x102 {
             return None;
         }
@@ -1425,10 +1432,7 @@ impl App {
         if self.page.get() == Page::Pick {
             return self.pick_list_key(m, w, row);
         }
-        let can_go = matches!(
-            self.lines.borrow().get(row as usize).map(|l| l.act()),
-            Some(Act::RemoveExclude(_) | Act::RemoveFolder(_) | Act::RemoveList(_))
-        );
+        let can_go = self.can_remove(row);
         match (m, w) {
             (0x102, _) => {}
             (_, 0x1B) => self.go(Page::Search),
@@ -1513,6 +1517,7 @@ impl App {
     }
 
     fn click(&self, x: i32, y: i32) {
+        self.end_capture();
         let r = self.client();
         if inside(&self.undo_button.get(), x, y) {
             self.undo();
@@ -1595,12 +1600,12 @@ impl App {
                     }
                     -2 => {
                         let row = (*(l as *const NotifyItem)).item;
+                        let mut r = Rect::default();
+                        GetClientRect(n.hwnd, &mut r);
+                        let on_word = (*(l as *const NotifyItem)).at.x >= r.right - self.take_width();
                         if self.page.get() == Page::Pick {
-                            let mut r = Rect::default();
-                            GetClientRect(n.hwnd, &mut r);
-                            let x = (*(l as *const NotifyItem)).at.x;
-                            self.press_pick(row as isize, x >= r.right - self.take_width());
-                        } else {
+                            self.press_pick(row as isize, on_word);
+                        } else if on_word || !self.can_remove(row as isize) {
                             self.press_line(row as isize);
                         }
                     }

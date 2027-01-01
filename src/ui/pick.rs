@@ -318,7 +318,7 @@ impl App {
 
     /// How wide the word "Choose" is at the right of a line, with some room around it.
     pub fn take_width(&self) -> i32 {
-        self.dp(SIDE + 90)
+        self.dp(SIDE - EDGE + 90)
     }
 
     fn pick_key(&self, m: u32, w: usize) -> Option<isize> {
