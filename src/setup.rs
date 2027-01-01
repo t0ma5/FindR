@@ -2,6 +2,7 @@
 //!
 //! The program is its own setup. Started from anywhere else than its place in Program Files, it offers to go there.
 
+use crate::lang::pick;
 use crate::service::{installed_exe, uninstall};
 use crate::sys::{self, wide};
 use std::ffi::c_void;
@@ -145,7 +146,7 @@ fn make_shortcut(to: &Path, exe: &Path) -> io::Result<()> {
         let set_about: Text = std::mem::transmute(f(link, 7));
         let ask: Ask = std::mem::transmute(f(link, 0));
         let release: Release = std::mem::transmute(f(link, 2));
-        set_about(link, wide("Finds files and folders by name").as_ptr());
+        set_about(link, wide(pick("Finds files and folders by name", "Busca archivos y carpetas por nombre")).as_ptr());
         let mut file: Object = null_mut();
         let r = good(set_path(link, wide(&exe.to_string_lossy()).as_ptr()))
             .and_then(|_| good(ask(link, &I_FILE, &mut file)))
@@ -282,10 +283,14 @@ pub fn remove() -> io::Result<()> {
     let text = match &r {
         Ok(()) => {
             let _ = start_with_windows(false);
-            "FindR is removed. Your settings are still there, in %APPDATA%\\FindR.".to_string()
+            pick(
+                "FindR is removed. Your settings are still there, in %APPDATA%\\FindR.",
+                "FindR se ha desinstalado. Tu configuración sigue en %APPDATA%\\FindR.",
+            )
+            .to_string()
         }
         Err(e) if e.raw_os_error() == Some(SAID_NO) => return Ok(()),
-        Err(e) => format!("FindR could not be removed: {e}"),
+        Err(e) => format!("{}: {e}", pick("FindR could not be removed", "No se pudo desinstalar FindR")),
     };
     unsafe { MessageBoxW(null_mut(), wide(&text).as_ptr(), wide(NAME).as_ptr(), 0) };
     r

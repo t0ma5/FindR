@@ -5,9 +5,12 @@ use super::*;
 use findr_core::words::{self, MATCH};
 
 /// What a menu offers: the text, and the word it writes. An empty word takes the filter away.
-type Choices = &'static [(&'static str, &'static str)];
+type Choices = &'static [(Name, &'static str)];
 
-pub const MENUS: [(&str, Choices); 3] = [
+/// Asked for when it is shown, because the language is known only then.
+type Name = fn() -> &'static str;
+
+pub const MENUS: [(Name, Choices); 3] = [
     (
         text::filters::KIND,
         &[
@@ -57,8 +60,8 @@ impl App {
         // from the right, so that they end where the columns end
         for k in (0..4).rev() {
             let (name, on) = match MENUS.get(k) {
-                Some(m) => (m.0, words::has(&typed, BEGINNINGS[k])),
-                None => (text::filters::MATCH, words::has(&typed, &MATCH)),
+                Some(m) => (m.0(), words::has(&typed, BEGINNINGS[k])),
+                None => (text::filters::MATCH(), words::has(&typed, &MATCH)),
             };
             let w = pen.label_width(name, f.button, dp(1));
             let x = right - w;
@@ -84,19 +87,19 @@ impl App {
             Some((_, choices)) => {
                 let any = words::has(&typed, BEGINNINGS[k]);
                 let on = |w: &str| if w.is_empty() { !any } else { words::has_word(&typed, w) };
-                let entries: Vec<(&str, bool)> = choices.iter().map(|c| (c.0, on(c.1))).collect();
+                let entries: Vec<(&str, bool)> = choices.iter().map(|c| (c.0(), on(c.1))).collect();
                 let n = self.menu(&entries, p.x, p.y);
                 let Some(c) = n.checked_sub(1).and_then(|n| choices.get(n)) else { return self.focus() };
                 words::replace(&typed, BEGINNINGS[k], c.1)
             }
             None => {
                 let mut entries = vec![
-                    (text::filters::CAPITALS, words::has_word(&typed, MATCH[0])),
-                    (text::filters::ACCENTS, words::has_word(&typed, MATCH[1])),
+                    (text::filters::CAPITALS(), words::has_word(&typed, MATCH[0])),
+                    (text::filters::ACCENTS(), words::has_word(&typed, MATCH[1])),
                 ];
                 let near = words::has(&typed, &MATCH[2..]);
                 if near || words::can_be_near(&typed) {
-                    entries.push((text::filters::NEAR, near));
+                    entries.push((text::filters::NEAR(), near));
                 }
                 let n = self.menu(&entries, p.x, p.y);
                 let Some(on) = n.checked_sub(1).and_then(|n| entries.get(n)).map(|e| e.1) else { return self.focus() };

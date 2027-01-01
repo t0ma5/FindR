@@ -83,7 +83,7 @@ impl App {
 
     pub fn bring_back_opened(&self, list: &[String]) {
         if opened::save(list).is_err() {
-            self.say(text::NOT_SAVED);
+            self.say(text::NOT_SAVED());
         }
         self.load_opened();
     }

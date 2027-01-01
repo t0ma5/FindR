@@ -113,7 +113,7 @@ impl App {
             SAID_NO => {}
             // Windows says so too when the box was only closed: then it must not count as opened
             0.. => self.after_opening(),
-            _ => self.say(text::NOT_OPENED),
+            _ => self.say(text::NOT_OPENED()),
         }
     }
 
@@ -132,7 +132,7 @@ impl App {
             self.hold(|| ShellExecuteExW(&mut e))
         };
         if ok == 0 {
-            self.say(text::GONE);
+            self.say(text::GONE());
         }
     }
 
@@ -141,7 +141,7 @@ impl App {
     pub fn drag(&self) {
         let ids = self.chosen();
         if ids.iter().any(|id| id.is_in_archive()) {
-            return self.say(text::DRAG_IN_ARCHIVE);
+            return self.say(text::DRAG_IN_ARCHIVE());
         }
         if ids.len() > MOST_DRAGGED {
             return self.say(text::drag_fewer(MOST_DRAGGED));
@@ -161,7 +161,7 @@ impl App {
             let Some(data) = data_of(&paths) else {
                 // Windows makes no such thing for a path that is too long for it, and for some network places
                 let there = |p: &Vec<u16>| std::path::Path::new(&String::from_utf16_lossy(&p[..p.len() - 1])).exists();
-                return self.say(if paths.iter().all(there) { text::NOT_DRAGGED } else { text::GONE });
+                return self.say(if paths.iter().all(there) { text::NOT_DRAGGED() } else { text::GONE() });
             };
             const COPY_OR_LINK: u32 = 1 | 4;
             let mut done = 0;

@@ -91,9 +91,9 @@ impl App {
         self.pick_late.set(None);
         *self.pick.borrow_mut() = Some(Pick { what, at: None, shown: Vec::new(), number: 0 });
         let cue = match what {
-            For::Exclude => text::pick::EXCLUDE,
-            For::Folder => text::pick::FOLDER,
-            For::List => text::pick::LIST,
+            For::Exclude => text::pick::EXCLUDE(),
+            For::Folder => text::pick::FOLDER(),
+            For::List => text::pick::LIST(),
         };
         unsafe { SendMessageW(self.pick_field.get(), 0x1501, 1, wide(cue).as_ptr() as isize) };
         self.note.borrow_mut().clear();
@@ -224,7 +224,7 @@ impl App {
             }
             if let Some(dir) = &at {
                 let root = split_root(dir).1.is_empty();
-                lines.push(Line::pick(dir, text::pick::UP, Act::Up(opened && self.can_take(p.what, true, root))));
+                lines.push(Line::pick(dir, text::pick::UP(), Act::Up(opened && self.can_take(p.what, true, root))));
             }
             for (i, f) in shown.iter().enumerate() {
                 let root = split_root(&f.path).1.is_empty();
@@ -239,9 +239,9 @@ impl App {
             }
             if shown.is_empty() {
                 let t = match p.what {
-                    _ if !opened => text::pick::NOT_OPENED,
-                    For::Folder if at.is_none() => text::pick::NO_DRIVES,
-                    _ => text::NOTHING,
+                    _ if !opened => text::pick::NOT_OPENED(),
+                    For::Folder if at.is_none() => text::pick::NO_DRIVES(),
+                    _ => text::NOTHING(),
                 };
                 lines.push(Line::pick(t, "", Act::Nothing));
             }
@@ -386,9 +386,9 @@ impl App {
         let top = r.bottom - dp(STATUS);
         if self.note.borrow().is_empty() {
             let hint = if self.pick.borrow().as_ref().is_some_and(|p| p.what == For::List) {
-                text::pick::HINT_LIST
+                text::pick::HINT_LIST()
             } else {
-                text::pick::HINT
+                text::pick::HINT()
             };
             pen.plain(hint, f.note, QUIET, Rect { left: dp(SIDE), top, right: r.right - dp(SIDE), bottom: r.bottom });
         }

@@ -1,5 +1,6 @@
 //! findr                  the window. From outside its place in Program Files it offers to install or update
 //! findr --apart          the window, without that offer, and beside one that is open already. For testing
+//!                        (with --spanish or --english also in that language)
 //! findr --hidden         the same, but it waits for the shortcut
 //! findr install USER     copies the program and sets up the service (needs admin rights)
 //! findr uninstall        takes both away
@@ -9,7 +10,7 @@
 
 mod ui;
 
-use findr_core::{service, setup};
+use findr_core::{lang, service, setup};
 use std::io;
 
 fn main() {
@@ -29,6 +30,11 @@ fn main() {
             Ok(())
         }
         Some("--apart") => {
+            for (word, spanish) in [("--spanish", true), ("--english", false)] {
+                if args.iter().any(|a| a == word) {
+                    lang::choose(spanish);
+                }
+            }
             ui::run(hidden, false, true);
             Ok(())
         }

@@ -297,6 +297,7 @@ program and run with full rights. Setup is the one for daily use.
    file with several names counts once. "Open with" and "Properties". Dragging files out, as a copy or link only, so that
    a slip of the mouse never moves a file. Left out on purpose: the full right-click menu of Windows, because it loads the
    code of other programs into FindR, and a saved index of document text. Settings can be exported and imported.
+   Spanish beside English, chosen by the language of Windows and not by a setting. All words are in `src/ui/text.rs`.
 
 ## Tools
 

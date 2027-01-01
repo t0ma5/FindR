@@ -122,6 +122,7 @@ Open the menu (the three dots) and choose "Settings". The lists there are empty 
 - **More places.** Folders or whole drives on USB, network and encrypted drives. FindR reads them once and then watches them for changes. When a drive goes away, its names are dropped, and when it comes back, it is read again. Some drives don't tell when files change: for those, "Read them again every night" reads all added folders again at 3:00. This switch shows up once a folder is added.
 - **File lists.** FindR's own `.findr` lists, and `.efu` lists from Everything, for drives that are not connected. What they hold is marked "Offline" and can't be renamed or deleted. FindR reads a list again when its file changes.
 - **Export and import settings.** A copy as a text file, to keep or for another PC. Importing takes the place of all settings, and can be undone right after. The copy holds the paths of the folders and lists you added, but not the files you opened.
+- **Language.** There is no setting for it. FindR speaks Spanish when Windows does, and English otherwise. The search words, like `kind:picture`, are the same in both.
 - **Open settings file.** All of this is in one small text file, which can also be changed by hand. Changes made there count when this page is opened again.
 - **About.** The version, and links to the latest release and the source code.
 

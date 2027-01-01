@@ -90,7 +90,7 @@ impl App {
                 0, wide("EDIT").as_ptr(), null(), CHILD_SCROLLS_SIDEWAYS, 0, 0, 0, 0, w, 5 as H, instance, null(),
             );
             self.inside.field.set(field);
-            SendMessageW(field, 0x1501, 1, wide(text::TEXT_INSIDE).as_ptr() as isize);
+            SendMessageW(field, 0x1501, 1, wide(text::TEXT_INSIDE()).as_ptr() as isize);
             SendMessageW(field, 0xC5, 1000, 0);
             let p = SetWindowLongPtrW(field, -4, field_proc as *const () as isize);
             self.inside.field_proc.set(Some(std::mem::transmute::<isize, Proc>(p)));
@@ -135,7 +135,7 @@ impl App {
         let mut buttons = [Rect::default(); 2];
         let i = &self.inside;
         for (k, (name, on)) in
-            [(text::IN_DOCUMENTS, i.documents.get()), (text::IN_ARCHIVES, i.archives.get())].into_iter().enumerate()
+            [(text::IN_DOCUMENTS(), i.documents.get()), (text::IN_ARCHIVES(), i.archives.get())].into_iter().enumerate()
         {
             let w = pen.label(name, f.button, if on { FORE } else { QUIET }, dp(1), x, top, bottom);
             if on {
@@ -174,7 +174,7 @@ impl App {
         pen.runs(&[(t, f.note, QUIET)], x, w.min(r.right - dp(SIDE) - x), top, r.bottom);
         x += w + dp(SIDE);
         if s.runs {
-            let w = pen.label(text::CANCEL, f.button, FORE, dp(1), x, top, r.bottom);
+            let w = pen.label(text::CANCEL(), f.button, FORE, dp(1), x, top, r.bottom);
             self.inside.cancel.set(Rect { left: x - dp(8), top, right: x + w + dp(8), bottom: r.bottom });
             x += w + dp(SIDE);
         }

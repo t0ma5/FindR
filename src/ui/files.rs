@@ -22,11 +22,11 @@ pub fn move_file(from: &[u16], to: &[u16]) -> Option<&'static str> {
         return None;
     }
     Some(match std::io::Error::last_os_error().raw_os_error() {
-        Some(80 | 183) => text::EXISTS,
-        Some(2 | 3) => text::GONE,
-        Some(5) => text::NOT_ALLOWED,
-        Some(32 | 33) => text::IN_USE,
-        _ => text::NOT_RENAMED,
+        Some(80 | 183) => text::EXISTS(),
+        Some(2 | 3) => text::GONE(),
+        Some(5) => text::NOT_ALLOWED(),
+        Some(32 | 33) => text::IN_USE(),
+        _ => text::NOT_RENAMED(),
     })
 }
 
@@ -63,9 +63,9 @@ impl App {
     /// Why this can't be changed, if so.
     fn fixed(&self, id: Id) -> Option<&'static str> {
         if id.is_in_archive() {
-            return Some(text::ONLY_IN_ARCHIVE);
+            return Some(text::ONLY_IN_ARCHIVE());
         }
-        self.store.borrow().drives[id.drive()].offline.then_some(text::ONLY_A_LIST)
+        self.store.borrow().drives[id.drive()].offline.then_some(text::ONLY_A_LIST())
     }
 
     // ---- rename ----
@@ -139,13 +139,13 @@ impl App {
             return;
         }
         let typed = String::from_utf16_lossy(&b[..n]);
-        let Some(name) = good_name(&typed) else { return self.say(text::BAD_NAME) };
+        let Some(name) = good_name(&typed) else { return self.say(text::BAD_NAME()) };
         let mut to = r.path[..at].to_vec();
         to.extend(utf16(name));
         match move_file(&r.path, &to) {
             Some(problem) => self.say(problem),
             None => {
-                self.say(text::RENAMED);
+                self.say(text::RENAMED());
                 *self.undo.borrow_mut() = Some(Undo::Rename(to, r.path));
             }
         }
@@ -159,7 +159,7 @@ impl App {
             return self.say(why);
         }
         if ids.iter().any(|&id| self.path(id).len() <= 3) {
-            return self.say(text::WHOLE_DRIVE);
+            return self.say(text::WHOLE_DRIVE());
         }
         // these, whatever is selected when the question is answered
         let paths: Vec<Vec<u16>> = ids.iter().map(|&id| self.path(id)).collect();
@@ -168,8 +168,8 @@ impl App {
             1 => self.delete_now(paths),
             n => self.ask(Question {
                 title: text::delete_many(n),
-                text: text::DELETE_TEXT.to_string(),
-                button: text::DELETE,
+                text: text::DELETE_TEXT().to_string(),
+                button: text::DELETE(),
                 then: Box::new(move |a| a.delete_now(paths)),
                 first: 0,
             }),
@@ -206,7 +206,7 @@ impl App {
         if op.stopped != 0 || r == USER_SAID_NO {
             return;
         }
-        self.say(if r == 0 { text::deleted(n) } else { text::NOT_DELETED.to_string() });
+        self.say(if r == 0 { text::deleted(n) } else { text::NOT_DELETED().to_string() });
     }
 
     // ---- save ----
@@ -223,7 +223,7 @@ impl App {
     pub fn save_results(&self) {
         let ids = self.to_save();
         if ids.is_empty() {
-            return self.say(text::NOTHING_TO_SAVE);
+            return self.say(text::NOTHING_TO_SAVE());
         }
         // names of an encrypted drive would be readable outside it
         let own: Vec<String> = {
@@ -241,9 +241,9 @@ impl App {
             self.save_now(ids);
         } else {
             self.ask(Question {
-                title: text::SAVE_ANYWAY.to_string(),
+                title: text::SAVE_ANYWAY().to_string(),
                 text: text::save_private(&own.join(", ")),
-                button: text::SAVE,
+                button: text::SAVE(),
                 then: Box::new(move |a| a.save_now(ids)),
                 first: 1,
             });
@@ -260,7 +260,7 @@ impl App {
         };
         match result {
             Ok(()) => self.say(text::saved(ids.len())),
-            Err(_) => self.say(text::NOT_WRITTEN),
+            Err(_) => self.say(text::NOT_WRITTEN()),
         }
     }
 
@@ -311,7 +311,7 @@ impl App {
     }
 
     fn choose_save(&self) -> Option<(String, Kind)> {
-        let (p, i) = self.file_box(true, text::SAVE_NAME, text::SAVE_KINDS, text::SAVE_RESULTS)?;
+        let (p, i) = self.file_box(true, text::SAVE_NAME(), text::SAVE_KINDS(), text::SAVE_RESULTS())?;
         let kind = Kind::ALL.get(i.wrapping_sub(1)).map_or(Kind::Txt, |k| k.0);
         // "x.txt" can be what Windows added by itself while another kind was chosen
         match (p.strip_suffix(".txt"), kind) {
@@ -319,7 +319,7 @@ impl App {
                 let p = format!("{stem}.{}", Kind::ALL[i - 1].1);
                 // Windows asked about the other name only
                 if std::path::Path::new(&p).exists() {
-                    self.say(text::EXISTS);
+                    self.say(text::EXISTS());
                     return None;
                 }
                 Some((p, k))

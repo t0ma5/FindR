@@ -630,7 +630,7 @@ impl App {
             all.iter().all(|&id: &Id| store.is_whole(self.outside(id)))
         };
         if !whole {
-            self.say(text::GONE);
+            self.say(text::GONE());
             return Vec::new();
         }
         all
@@ -756,7 +756,7 @@ impl App {
                     self.rows.borrow_mut().clear();
                     let mut s = self.store.borrow_mut();
                     if !s.put(&from, new) {
-                        self.failed.borrow_mut().insert(from, text::TOO_MANY.to_string());
+                        self.failed.borrow_mut().insert(from, text::TOO_MANY().to_string());
                     }
                     s.warm(self.sort.get().0);
                     renumbered = true;
@@ -972,7 +972,7 @@ impl App {
         let saved = settings::save(&self.settings.borrow());
         match saved {
             Ok(()) => self.say(text::new_shortcut(&s.to_string())),
-            Err(_) => self.say(text::NOT_SAVED),
+            Err(_) => self.say(text::NOT_SAVED()),
         }
     }
 
@@ -995,9 +995,9 @@ impl App {
             (r, std::io::Error::last_os_error().raw_os_error() == Some(CANCELLED))
         };
         match r {
-            2 | 3 => self.say(text::GONE),
+            2 | 3 => self.say(text::GONE()),
             5 if said_no => {} // the user said no to the question of Windows
-            0..=32 => self.say(text::NOT_OPENED),
+            0..=32 => self.say(text::NOT_OPENED()),
             // later, because the list may be in the middle of a double click
             _ => self.was_opened(id, path),
         }
@@ -1042,7 +1042,7 @@ impl App {
         unsafe {
             if OpenClipboard(self.window.get()) == 0 {
                 // another program holds it right now
-                return self.say(text::NOT_COPIED);
+                return self.say(text::NOT_COPIED());
             }
             EmptyClipboard();
             let put = |format: u32, b: &[u8]| {
@@ -1068,9 +1068,9 @@ impl App {
             CloseClipboard();
         }
         self.say(match (files, wanted && paths.len() > MOST_FILES) {
-            (true, _) => text::COPIED_FILES,
-            (false, true) => text::COPIED_ONLY_PATHS,
-            (false, false) => text::COPIED,
+            (true, _) => text::COPIED_FILES(),
+            (false, true) => text::COPIED_ONLY_PATHS(),
+            (false, false) => text::COPIED(),
         });
     }
 
@@ -1107,15 +1107,15 @@ impl App {
             self.hand_over.set(true);
             unsafe { PostQuitMessage(0) };
         } else if code != SAID_NO {
-            self.say(text::NOT_INSTALLED);
+            self.say(text::NOT_INSTALLED());
         }
     }
 
     fn offer_update(&self, old: Option<String>) {
         self.ask(Question {
-            title: text::UPDATE_TITLE.to_string(),
+            title: text::UPDATE_TITLE().to_string(),
             text: text::update(old.as_deref(), setup::VERSION),
-            button: text::UPDATE,
+            button: text::UPDATE(),
             then: Box::new(|a| a.install_service()),
             first: 1,
         });
@@ -1193,7 +1193,7 @@ impl App {
     fn main_menu(&self, x: i32, y: i32) {
         let sort = self.sort.get().0;
         let on = |s: Sort| sort == s;
-        let s = text::SORT;
+        let s = text::SORT();
         let n = self.menu(
             &[
                 (s[0], on(Sort::Name)),
@@ -1201,9 +1201,9 @@ impl App {
                 (s[2], on(Sort::Size)),
                 (s[3], on(Sort::Date)),
                 ("", false),
-                (text::SAVE_RESULTS, false),
-                (text::SETTINGS, false),
-                (text::QUIT, false),
+                (text::SAVE_RESULTS(), false),
+                (text::SETTINGS(), false),
+                (text::QUIT(), false),
             ],
             x,
             y,
@@ -1237,17 +1237,17 @@ impl App {
         }
         let with = self.selected().first().is_some_and(|&id| self.can_open_with(id));
         let entries: Vec<(&str, fn(&App))> = [
-            (text::OPEN, App::open as fn(&App)),
-            (text::OPEN_WITH, App::open_with),
-            (text::SHOW, App::show_in_folder),
-            (text::COPY_PATH, |a| a.copy(false)),
-            (text::COPY, |a| a.copy(true)),
-            (text::RENAME, App::start_rename),
-            (text::DELETE, App::delete),
-            (text::PROPERTIES, App::properties),
+            (text::OPEN(), App::open as fn(&App)),
+            (text::OPEN_WITH(), App::open_with),
+            (text::SHOW(), App::show_in_folder),
+            (text::COPY_PATH(), |a| a.copy(false)),
+            (text::COPY(), |a| a.copy(true)),
+            (text::RENAME(), App::start_rename),
+            (text::DELETE(), App::delete),
+            (text::PROPERTIES(), App::properties),
         ]
         .into_iter()
-        .filter(|e| with || e.0 != text::OPEN_WITH)
+        .filter(|e| with || e.0 != text::OPEN_WITH())
         .collect();
         let names: Vec<(&str, bool)> = entries.iter().map(|e| (e.0, false)).collect();
         let n = self.menu(&names, p.x, p.y);
@@ -1288,7 +1288,7 @@ impl App {
                     self.paint_pick(&pen, &f, r);
                 } else {
                     let space = self.dpi.get() * 21 / 960; // 0.15 of the letter height
-                    pen.label(text::SETTINGS, f.title, FORE, space, dp(SIDE + 24 + 16), 0, dp(TOP));
+                    pen.label(text::SETTINGS(), f.title, FORE, space, dp(SIDE + 24 + 16), 0, dp(TOP));
                 }
                 self.fill(dc, 0, dp(TOP), r.right, dp(TOP) + 1, 3);
             } else {
@@ -1312,7 +1312,7 @@ impl App {
         for (i, (left, right)) in self.columns(self.list_width()).into_iter().enumerate() {
             let on = sort == [Sort::Name, Sort::Path, Sort::Size, Sort::Date][i];
             let color = if on { FORE } else { QUIET };
-            let title = text::COLUMNS[i];
+            let title = text::COLUMNS()[i];
             let title = if on { format!("{title} {}", if turned { '↓' } else { '↑' }) } else { title.to_string() };
             let (mut x, space) = (left + dp(EDGE), dp(1));
             if i == 2 {
@@ -1367,8 +1367,8 @@ impl App {
         let mut right = r.right - dp(SIDE);
         self.undo_button.set(Rect::default());
         if self.undo.borrow().is_some() {
-            let w = pen.label_width(text::UNDO, f.button, dp(1));
-            pen.label(text::UNDO, f.button, FORE, dp(1), right - w, top, r.bottom);
+            let w = pen.label_width(text::UNDO(), f.button, dp(1));
+            pen.label(text::UNDO(), f.button, FORE, dp(1), right - w, top, r.bottom);
             self.undo_button.set(Rect { left: right - w - dp(8), top, right: r.right, bottom: r.bottom });
             right -= w + dp(16);
         }
@@ -1397,31 +1397,31 @@ impl App {
         };
         let reading = self.store.borrow().is_empty();
         if reading && self.no_service.get() {
-            center(text::NO_SERVICE[0], f.name, FORE, middle - dp(60));
-            center(text::NO_SERVICE[1], f.note, QUIET, middle - dp(36));
+            center(text::NO_SERVICE()[0], f.name, FORE, middle - dp(60));
+            center(text::NO_SERVICE()[1], f.note, QUIET, middle - dp(36));
             let (w, h) = (dp(128), dp(48));
             let b = Rect { left: (r.right - w) / 2, top: middle, right: (r.right + w) / 2, bottom: middle + h };
             self.fill(pen.dc, b.left, b.top, b.right, b.bottom, 1);
             self.fill(pen.dc, b.left + 1, b.top + 1, b.right - 1, b.bottom - 1, 0);
             self.install.set(b);
-            let s = utf16(&text::INSTALL.to_uppercase());
+            let s = utf16(&text::INSTALL().to_uppercase());
             unsafe {
                 SelectObject(pen.dc, f.button);
                 SetTextCharacterExtra(pen.dc, dp(1));
             }
             let sw = pen.width(&s);
             unsafe { SetTextCharacterExtra(pen.dc, 0) };
-            pen.label(text::INSTALL, f.button, FORE, dp(1), (r.right - sw) / 2, b.top, b.bottom);
+            pen.label(text::INSTALL(), f.button, FORE, dp(1), (r.right - sw) / 2, b.top, b.bottom);
             return;
         }
         let s = if reading {
-            text::READING
+            text::READING()
         } else if self.query.borrow().is_empty() {
-            text::TYPE_SOMETHING
+            text::TYPE_SOMETHING()
         } else if self.inside.runs() {
-            text::LOOKING
+            text::LOOKING()
         } else {
-            text::NOTHING
+            text::NOTHING()
         };
         let s16 = utf16(&s.to_uppercase());
         unsafe {
@@ -1464,10 +1464,10 @@ impl App {
         pen.runs(&n, at(0).left, at(0).right - at(0).left, r.top, line);
         let mut p = split(&folder, &q, [f.note, f.note_bold], [QUIET, FORE]);
         if offline {
-            p.insert(0, (utf16(text::OFFLINE), f.note, FORE));
+            p.insert(0, (utf16(text::OFFLINE()), f.note, FORE));
         }
         if self.is_opened(d.item as usize) {
-            p.insert(0, (utf16(text::OPENED), f.note, FORE));
+            p.insert(0, (utf16(text::OPENED()), f.note, FORE));
         }
         pen.runs(&p, at(1).left, at(1).right - at(1).left, r.top, line);
         if !dir || !id.is_in_archive() {
@@ -1675,7 +1675,7 @@ impl App {
                 0, wide("EDIT").as_ptr(), null(), CHILD_VISIBLE | SCROLLS_SIDEWAYS, 0, 0, 0, 0, w, 1 as H, instance, null(),
             );
             self.edit.set(edit);
-            SendMessageW(edit, 0x1501, 1, wide(text::SEARCH).as_ptr() as isize);
+            SendMessageW(edit, 0x1501, 1, wide(text::SEARCH()).as_ptr() as isize);
             SendMessageW(edit, 0xC5, 1000, 0); // at most this many letters
             let p = SetWindowLongPtrW(edit, -4, edit_proc as *const () as isize);
             self.edit_proc.set(Some(std::mem::transmute::<isize, Proc>(p)));
@@ -1840,7 +1840,7 @@ impl App {
                         let Some(&id) = self.rows.borrow().get(d.item.item as usize) else { return };
                         // also for what lies in an archive
                         let a = self.about(id);
-                        let before = if self.is_opened(d.item.item as usize) { text::OPENED } else { "" };
+                        let before = if self.is_opened(d.item.item as usize) { text::OPENED() } else { "" };
                         let mut t = format!("{}, {before}{}", a.name, a.folder);
                         if !a.dir || !id.is_in_archive() {
                             t += &format!(", {}", text::size(a.size));
@@ -1918,7 +1918,7 @@ impl App {
                 }
                 0x24 => {
                     let i = &mut *(l as *mut MinMax);
-                    i.min_track = Point { x: self.dp(640), y: self.dp(320) };
+                    i.min_track = Point { x: self.dp(text::least_width()), y: self.dp(320) };
                 }
                 0x2B if (*(l as *const DrawItem)).kind == OF_A_MENU => self.paint_entry(&*(l as *const DrawItem)),
                 0x2B if (*(l as *const DrawItem)).hwnd == self.lines_list.get() => self.paint_line(&*(l as *const DrawItem)),

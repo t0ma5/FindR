@@ -57,8 +57,8 @@ impl Line {
     /// The word at its right.
     fn word(&self) -> &'static str {
         match self.act {
-            Act::RemoveExclude(_) | Act::RemoveFolder(_) | Act::RemoveList(_) => text::settings::REMOVE,
-            Act::Up(true) | Act::Pick(_, true) => text::pick::CHOOSE,
+            Act::RemoveExclude(_) | Act::RemoveFolder(_) | Act::RemoveList(_) => text::settings::REMOVE(),
+            Act::Up(true) | Act::Pick(_, true) => text::pick::CHOOSE(),
             _ => "",
         }
     }
@@ -182,7 +182,7 @@ impl App {
     /// Saves new settings and puts them to use at once.
     fn change(&self, new: Settings) -> bool {
         if settings::save(&new).is_err() {
-            self.say(text::NOT_SAVED);
+            self.say(text::NOT_SAVED());
             return false;
         }
         self.end_settings_undo();
@@ -253,9 +253,9 @@ impl App {
             return text::cant_read(why);
         }
         if self.gone.borrow().contains(source) {
-            return text::NOT_CONNECTED.to_string();
+            return text::NOT_CONNECTED().to_string();
         }
-        self.store.borrow().count(source).map_or(text::READING_IT.to_string(), text::names)
+        self.store.borrow().count(source).map_or(text::READING_IT().to_string(), text::names)
     }
 
     pub fn make_lines(&self) {
@@ -265,48 +265,48 @@ impl App {
             v.push(Line { name: name.to_string(), note: note.to_string(), act, on });
         };
         use text::settings as t;
-        add(t::KEYS, "", Act::Nothing, None);
-        add(t::SHORTCUT, &self.shortcut.get().to_string(), Act::Shortcut, None);
+        add(t::KEYS(), "", Act::Nothing, None);
+        add(t::SHORTCUT(), &self.shortcut.get().to_string(), Act::Shortcut, None);
 
-        add(t::CLOSE, t::CLOSE_NOTE, Act::Close, Some(s.close));
-        add(t::REMEMBER, t::REMEMBER_NOTE, Act::Remember, Some(s.remember));
+        add(t::CLOSE(), t::CLOSE_NOTE(), Act::Close, Some(s.close));
+        add(t::REMEMBER(), t::REMEMBER_NOTE(), Act::Remember, Some(s.remember));
         if self.opened_count() > 0 {
-            add(t::FORGET, &t::forget_note(self.opened_count()), Act::Forget, None);
+            add(t::FORGET(), &t::forget_note(self.opened_count()), Act::Forget, None);
         }
         // another copy of the program would not be the one that starts
         if std::env::current_exe().is_ok_and(|e| e == service::installed_exe()) {
-            add(t::AUTOSTART, t::AUTOSTART_NOTE, Act::Autostart, Some(setup::starts_with_windows()));
+            add(t::AUTOSTART(), t::AUTOSTART_NOTE(), Act::Autostart, Some(setup::starts_with_windows()));
         }
 
-        add(t::LEFT_OUT, "", Act::Nothing, None);
+        add(t::LEFT_OUT(), "", Act::Nothing, None);
         for (i, p) in s.exclude.iter().enumerate() {
-            add(p, if is_name(p) { t::EVERYWHERE } else { "" }, Act::RemoveExclude(i), None);
+            add(p, if is_name(p) { t::EVERYWHERE() } else { "" }, Act::RemoveExclude(i), None);
         }
-        add(t::ADD_EXCLUDE, t::ADD_EXCLUDE_NOTE, Act::AddExclude, None);
+        add(t::ADD_EXCLUDE(), t::ADD_EXCLUDE_NOTE(), Act::AddExclude, None);
 
-        add(t::PLACES, "", Act::Nothing, None);
+        add(t::PLACES(), "", Act::Nothing, None);
         for (i, p) in s.folders.iter().enumerate() {
             add(p, &self.place_note(p), Act::RemoveFolder(i), None);
         }
-        add(t::ADD_FOLDER, t::ADD_FOLDER_NOTE, Act::AddFolder, None);
+        add(t::ADD_FOLDER(), t::ADD_FOLDER_NOTE(), Act::AddFolder, None);
         if !s.folders.is_empty() {
-            add(t::DAILY, t::DAILY_NOTE, Act::Daily, Some(s.daily));
+            add(t::DAILY(), t::DAILY_NOTE(), Act::Daily, Some(s.daily));
         }
 
-        add(t::LISTS, "", Act::Nothing, None);
+        add(t::LISTS(), "", Act::Nothing, None);
         for (i, p) in s.lists.iter().enumerate() {
             add(p, &self.place_note(p), Act::RemoveList(i), None);
         }
-        add(t::ADD_LIST, t::ADD_LIST_NOTE, Act::AddList, None);
+        add(t::ADD_LIST(), t::ADD_LIST_NOTE(), Act::AddList, None);
 
-        add(t::MORE, "", Act::Nothing, None);
-        add(t::EXPORT, t::EXPORT_NOTE, Act::Export, None);
-        add(t::IMPORT, t::IMPORT_NOTE, Act::Import, None);
-        add(t::FILE, t::FILE_NOTE, Act::File, None);
+        add(t::MORE(), "", Act::Nothing, None);
+        add(t::EXPORT(), t::EXPORT_NOTE(), Act::Export, None);
+        add(t::IMPORT(), t::IMPORT_NOTE(), Act::Import, None);
+        add(t::FILE(), t::FILE_NOTE(), Act::File, None);
 
-        add(t::ABOUT, "", Act::Nothing, None);
-        add(t::UPDATES, &t::updates_note(env!("CARGO_PKG_VERSION")), Act::Updates, None);
-        add(t::SOURCE, REPOSITORY.trim_start_matches("https://"), Act::Source, None);
+        add(t::ABOUT(), "", Act::Nothing, None);
+        add(t::UPDATES(), &t::updates_note(env!("CARGO_PKG_VERSION")), Act::Updates, None);
+        add(t::SOURCE(), REPOSITORY.trim_start_matches("https://"), Act::Source, None);
         drop(s);
 
         let n = v.len();
@@ -341,7 +341,7 @@ impl App {
             Act::Shortcut => return self.start_capture(),
             Act::Autostart => {
                 if setup::start_with_windows(!setup::starts_with_windows()).is_err() {
-                    self.say(text::NOT_SAVED);
+                    self.say(text::NOT_SAVED());
                 }
                 return self.make_lines();
             }
@@ -356,9 +356,9 @@ impl App {
                 return;
             }
             Act::Forget => {
-                let Some(list) = self.forget_opened() else { return self.say(text::NOT_SAVED) };
+                let Some(list) = self.forget_opened() else { return self.say(text::NOT_SAVED()) };
                 self.make_lines();
-                self.say(text::FORGOTTEN);
+                self.say(text::FORGOTTEN());
                 *self.undo.borrow_mut() = Some(Undo::Opened(list));
                 return;
             }
@@ -377,7 +377,7 @@ impl App {
             Act::Import => return self.import(),
             Act::File => {
                 if settings::save(&old).is_err() {
-                    return self.say(text::NOT_SAVED);
+                    return self.say(text::NOT_SAVED());
                 }
                 return self.start(&settings::file().to_string_lossy());
             }
@@ -392,15 +392,15 @@ impl App {
 
     fn export(&self) {
         use text::settings as t;
-        let Some((to, _)) = self.hold(|| self.file_box(true, &text::export_name(), t::FILES, t::EXPORT)) else { return };
+        let Some((to, _)) = self.hold(|| self.file_box(true, &text::export_name(), t::FILES(), t::EXPORT())) else { return };
         let done = settings::export(std::path::Path::new(&to));
-        self.say(if done.is_ok() { text::EXPORTED } else { text::NOT_WRITTEN });
+        self.say(if done.is_ok() { text::EXPORTED() } else { text::NOT_WRITTEN() });
     }
 
     fn import(&self) {
         use text::settings as t;
-        let Some((from, _)) = self.hold(|| self.file_box(false, "", t::FILES, t::IMPORT)) else { return };
-        let Some(mut new) = settings::import(std::path::Path::new(&from)) else { return self.say(text::NOT_IMPORTED) };
+        let Some((from, _)) = self.hold(|| self.file_box(false, "", t::FILES(), t::IMPORT())) else { return };
+        let Some(mut new) = settings::import(std::path::Path::new(&from)) else { return self.say(text::NOT_IMPORTED()) };
         let old = self.settings.borrow().clone();
         let wanted = new.shortcut;
         // keys that another program has would leave no way to open FindR
@@ -416,7 +416,7 @@ impl App {
         if taken {
             self.say(text::imported_without_keys(&wanted.to_string()));
         } else {
-            self.say(text::IMPORTED);
+            self.say(text::IMPORTED());
         }
         *self.undo.borrow_mut() = Some(Undo::Settings(Box::new(old)));
     }
@@ -442,7 +442,7 @@ impl App {
             For::List => self.add(s, |s| &mut s.lists, path),
             For::Folder => {
                 if sys::ntfs_drives().iter().any(|d| path.get(..2).is_some_and(|q| q.eq_ignore_ascii_case(d))) {
-                    return self.say(text::ALREADY);
+                    return self.say(text::ALREADY());
                 }
                 self.add(s, |s| &mut s.folders, path)
             }
@@ -451,7 +451,7 @@ impl App {
 
     fn add(&self, mut s: Settings, list: fn(&mut Settings) -> &mut Vec<String>, p: String) {
         if list(&mut s).iter().any(|o| same_path(o, &p)) {
-            return self.say(text::ALREADY);
+            return self.say(text::ALREADY());
         }
         list(&mut s).push(p);
         self.change(s);
@@ -460,7 +460,7 @@ impl App {
     fn start(&self, what: &str) {
         let w = wide(what);
         if unsafe { ShellExecuteW(self.window.get(), null(), w.as_ptr(), null(), null(), 1) } <= 32 {
-            self.say(text::NOT_OPENED);
+            self.say(text::NOT_OPENED());
         }
     }
 
@@ -491,8 +491,8 @@ impl App {
     pub fn line_text(&self, row: usize) -> String {
         self.lines.borrow().get(row).map_or(String::new(), |l| {
             let state = match (l.on, l.act) {
-                (Some(true), _) => text::settings::ON,
-                (Some(false), _) => text::settings::OFF,
+                (Some(true), _) => text::settings::ON(),
+                (Some(false), _) => text::settings::OFF(),
                 _ => l.word(),
             };
             [l.name.as_str(), &l.note, state].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(", ")
@@ -605,7 +605,7 @@ impl App {
         }
         let mut buttons = [Rect::default(); 2];
         let mut end = right;
-        for (i, label) in [(1, q.button), (0, text::CANCEL)] {
+        for (i, label) in [(1, q.button), (0, text::CANCEL())] {
             let tw = pen.label_width(label, f.button, dp(1));
             let b = Rect { left: end - tw - dp(32), top: y + h - dp(64), right: end, bottom: y + h - dp(20) };
             self.fill(pen.dc, b.left, b.top, b.right, b.bottom, if i == 1 { 1 } else { 3 });

@@ -1,5 +1,6 @@
 //! Writes results to a file: TXT, CSV, HTML or a file list (.findr).
 
+use crate::lang::{pick, spanish};
 use std::io::{self, Write};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -46,6 +47,12 @@ fn html(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+/// What the columns are called, in the window and in saved tables. A file list has names of its own that never change,
+/// because other programs read it.
+pub fn columns() -> [&'static str; 4] {
+    if spanish() { ["Nombre", "Ruta", "Tamaño", "Modificado"] } else { ["Name", "Path", "Size", "Date modified"] }
+}
+
 /// `separator`: what the lists of this Windows use, "," or ";". `date`: how to write a date.
 pub fn write(
     out: &mut dyn Write,
@@ -63,7 +70,7 @@ pub fn write(
         Kind::Csv => {
             let s = separator;
             // the mark in front tells Excel that this is UTF-8
-            write!(out, "\u{FEFF}Name{s}Path{s}Size{s}Date modified\r\n")?;
+            write!(out, "\u{FEFF}{}\r\n", columns().join(s))?;
             for i in items {
                 // Excel would run a name that begins with one of these as a formula
                 let name = if i.name.starts_with(['=', '+', '-', '@']) { format!("'{}", i.name) } else { i.name };
@@ -72,14 +79,19 @@ pub fn write(
             }
         }
         Kind::Html => {
+            let [name, folder, size, changed] = columns();
+            let title = pick("FindR results", "Resultados de FindR");
+            write!(out, "<!doctype html>\n<html lang=\"{}\">\n<meta charset=\"utf-8\">\n", pick("en", "es"))?;
+            write!(out, "<title>{title}</title>\n<style>\n")?;
             out.write_all(
-                b"<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<title>FindR results</title>\n<style>\n\
+                b"\
                 body { margin: 20px; background: #111; color: #e6e6e6; font: 14px/21px Montserrat, sans-serif }\n\
                 table { border-collapse: collapse }\n\
                 th, td { padding: 6px 16px 6px 0; border-bottom: 1px solid #2c2c2c; text-align: left }\n\
                 td + td { color: #8c8c8c } .n { text-align: right }\n</style>\n\
-                <table>\n<tr><th>Name<th>Path<th class=\"n\">Size<th>Date modified\n",
+                <table>\n",
             )?;
+            writeln!(out, "<tr><th>{name}<th>{folder}<th class=\"n\">{size}<th>{changed}")?;
             for i in items {
                 let size = i.size.map_or(String::new(), |b| b.to_string());
                 writeln!(
@@ -135,6 +147,7 @@ mod tests {
 
     #[test]
     fn all_kinds() {
+        crate::lang::choose(false);
         assert_eq!(text(Kind::Txt), "E:\\x\\a \"b\", c.txt\r\nE:\\x\r\nE:\\y\r\nE:\\\r\nE:\\x\\=<1>&.txt\r\n");
         let csv = text(Kind::Csv);
         assert!(csv.contains("\"a \"\"b\"\", c.txt\";\"E:\\x\";5;1700000000\r\n") && csv.contains("\"'=<1>&.txt\""));

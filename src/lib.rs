@@ -2,6 +2,7 @@
 
 pub mod client;
 pub mod index;
+pub mod lang;
 pub mod ntfs;
 pub mod opened;
 pub mod places;
