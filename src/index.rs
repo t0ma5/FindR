@@ -120,8 +120,18 @@ pub struct Index {
     excluded: Bits,
     /// The ones among them that the user named.
     named: Vec<u32>,
+    /// Their paths below the drive, in small letters. A folder that is made again gets another record number, and is
+    /// known again by its path.
+    paths: Vec<String>,
     /// Folders with these names are left out wherever they lie. In small letters.
     skip: Vec<String>,
+    /// Names that were here before have another path now, or came into reach: a folder got another name or place, or
+    /// came after what it holds. Then the order by path no longer fits.
+    moved: bool,
+    /// How many slots there were when the folder order was last brought up to date.
+    seen: usize,
+    /// Record numbers that `forget` gave back, for places that count their own.
+    free: Vec<u32>,
     /// The sizes of folders don't fit the files in them any more.
     sums_old: bool,
     /// Sizes that a file list gives for its folders, by record. A list need not hold all the files of a folder.
@@ -219,7 +229,11 @@ impl Index {
             stale: true,
             excluded: Bits::default(),
             named: Vec::new(),
+            paths: Vec::new(),
             skip: Vec::new(),
+            moved: false,
+            seen: 0,
+            free: Vec::new(),
             sums_old: true,
             given: Default::default(),
             read_again: false,
@@ -241,6 +255,7 @@ impl Index {
             .filter_map(|p| p.trim_end_matches('\\').split_once('\\'))
             .filter(|(d, _)| d.eq_ignore_ascii_case(drive))
             .collect();
+        let paths: Vec<String> = here.iter().map(|(_, path): &(&str, &str)| path.to_lowercase()).collect();
         let skip: Vec<String> = exclude.iter().filter(|p| is_name(p)).map(|p| p.trim_end_matches('\\').to_lowercase()).collect();
         if !here.is_empty() || !skip.is_empty() {
             let mut up = vec![NONE; records];
@@ -292,6 +307,7 @@ impl Index {
         let mut x = Index::empty(drive, records, order.len(), bytes);
         x.excluded = excluded;
         x.named = named;
+        x.paths = paths;
         x.skip = skip;
         let mut tmp = (Vec::new(), Vec::new());
         for &i in &order {
@@ -307,8 +323,13 @@ impl Index {
     #[allow(clippy::too_many_arguments)]
     fn append(&mut self, rec: u32, parent: u32, name: &[u8], dir: bool, size: u64, mtime: u32, tmp: &mut (Vec<u16>, Vec<u8>)) {
         let slot = self.parent.len() as u32;
-        let drive = self.drive.clone();
-        let name = if rec == ROOT { drive.as_bytes() } else { name };
+        let drive;
+        let name = if rec == ROOT {
+            drive = self.drive.clone();
+            drive.as_bytes()
+        } else {
+            name
+        };
         self.names.push(name);
         if !name.is_ascii() {
             tmp.1.clear();
@@ -360,6 +381,30 @@ impl Index {
         }
     }
 
+    /// A folder with this name in the folder `parent` is one of the paths that are left out.
+    fn is_left_out(&self, parent: u32, name: &[u8]) -> bool {
+        if self.paths.is_empty() {
+            return false;
+        }
+        let name = String::from_utf8_lossy(name).to_lowercase();
+        self.paths.iter().any(|p: &String| {
+            let (above, last) = p.rsplit_once('\\').unwrap_or(("", p));
+            if last != name {
+                return false;
+            }
+            let Some(&slot) = self.by_rec.get(parent as usize).filter(|&&s| s != NONE) else { return false };
+            // "C:\\a\\b" without the drive
+            let full = self.path(slot as usize);
+            let rest = String::from_utf8_lossy(full.get(self.drive.len()..).unwrap_or_default()).to_lowercase();
+            rest.trim_start_matches('\\') == above
+        })
+    }
+
+    /// Since the last call, names that were here before have got another path. See `moved`.
+    pub fn take_moved(&mut self) -> bool {
+        std::mem::take(&mut self.moved)
+    }
+
     /// Takes over how a file looks now. Slots whose size or date changed, and new ones, go to `touched`.
     pub fn apply(&mut self, s: &State, touched: &mut Vec<u32>) {
         let rec = s.rec;
@@ -375,14 +420,15 @@ impl Index {
             return;
         }
         let was_excluded = self.excluded.has(rec as usize);
-        let keep: Vec<_> = s.names.iter().filter(|(p, n)| !self.excluded.has(*p as usize) && !(s.dir && is_one_of(n, &self.skip))).collect();
+        let out = |p: u32, n: &[u8]| s.dir && (is_one_of(n, &self.skip) || self.is_left_out(p, n));
+        let keep: Vec<_> = s.names.iter().filter(|(p, n)| !self.excluded.has(*p as usize) && !out(*p, n)).collect();
         if s.names.is_empty() || !s.dir {
             self.excluded.remove(rec as usize);
         } else if keep.is_empty() {
             self.excluded.add(rec as usize);
         } else if was_excluded {
-            // an excluded folder itself lies in a wanted one and stays out; one that was moved out is new to us
-            self.read_again |= !self.named.contains(&rec);
+            // it came out of a folder that is left out, or has another name now: what it holds is new to us
+            self.read_again = true;
             return;
         }
 
@@ -412,6 +458,7 @@ impl Index {
         let size = if !s.dir { s.size } else if old.is_empty() { 0 } else { self.size(old.start) };
         if !old.is_empty() {
             self.stale |= self.dirs.has(old.start);
+            self.moved |= self.dirs.has(old.start) && !keep.is_empty();
             self.by_rec[rec as usize] = NONE;
             for i in old {
                 self.dead.add(i);
@@ -444,27 +491,44 @@ impl Index {
             let rec = match old.remove(&e.name) {
                 Some((rec, dir)) if dir == e.dir => rec,
                 Some((rec, _)) => {
-                    self.forget(rec, touched);
-                    self.by_rec.len() as u32
+                    self.forget(vec![rec], touched);
+                    self.new_record()
                 }
-                None => self.by_rec.len() as u32,
+                None => self.new_record(),
             };
             let names = vec![(at, e.name.clone())];
             self.apply(&State { rec, dir: e.dir, size: e.size, mtime: e.mtime, names }, touched);
         }
-        for (rec, _) in old.into_values() {
-            self.forget(rec, touched);
-        }
+        self.forget(old.into_values().map(|o: (u32, bool)| o.0).collect(), touched);
     }
 
-    /// Takes away a file, or a folder with all it holds.
-    fn forget(&mut self, rec: u32, touched: &mut Vec<u32>) {
-        let mut todo = vec![rec];
-        while let Some(r) = todo.pop() {
-            if self.slots(r).next().is_some_and(|i| self.dirs.has(i)) {
-                todo.extend((0..self.len()).filter(|&i| self.parent[i] == r && !self.dead.has(i)).map(|i| self.rec[i]));
+    /// A record number for something new in a place that counts its own. Those that were given back come first, so
+    /// the lists by record don't grow with every file that ever was.
+    fn new_record(&mut self) -> u32 {
+        self.free.pop().unwrap_or(self.by_rec.len() as u32)
+    }
+
+    /// Takes away files, and folders with all they hold.
+    fn forget(&mut self, mut gone: Vec<u32>, touched: &mut Vec<u32>) {
+        let is_dir = |x: &Index, r: u32| x.slots(r).next().is_some_and(|i| x.dirs.has(i));
+        // What lies below, one level with each pass over all names: so a large tree costs as many passes as it is
+        // deep, and not one for each folder in it.
+        let mut below = Bits::default();
+        let mut from = 0;
+        while gone[from..].iter().any(|&r: &u32| is_dir(self, r)) {
+            gone[from..].iter().for_each(|&r: &u32| below.add(r as usize));
+            from = gone.len();
+            for i in 0..self.len() {
+                let r = self.rec[i];
+                // (all names of a file lie next to each other)
+                if below.has(self.parent[i] as usize) && !self.dead.has(i) && !below.has(r as usize) && gone.last() != Some(&r) {
+                    gone.push(r);
+                }
             }
+        }
+        for r in gone {
             self.apply(&State { rec: r, ..Default::default() }, touched);
+            self.free.push(r);
         }
     }
 
@@ -472,6 +536,7 @@ impl Index {
     /// True when folders did change.
     pub fn refresh(&mut self) -> bool {
         if !std::mem::take(&mut self.stale) {
+            self.seen = self.len();
             return false;
         }
         const UNKNOWN: u16 = u16::MAX;
@@ -529,8 +594,17 @@ impl Index {
             for (k, &p) in chunk.iter().enumerate() {
                 b |= (reached.has(p as usize) as u64) << k;
             }
-            visible.0[w] = b & !self.dead.0.get(w).copied().unwrap_or(0);
+            let live = !self.dead.0.get(w).copied().unwrap_or(0);
+            visible.0[w] = b & live;
+            // Something that was here before is in reach now and was not, or the other way round. New slots don't
+            // count: they find their place in the order one by one.
+            if w * 64 < self.seen && !self.moved {
+                let before = if (w + 1) * 64 <= self.seen { u64::MAX } else { (1 << (self.seen % 64)) - 1 };
+                let was = self.visible.0.get(w).copied().unwrap_or(0);
+                self.moved = (was ^ visible.0[w]) & live & before != 0;
+            }
         }
+        self.seen = self.len();
         self.dir_order = order;
         self.reached = reached;
         self.visible = visible;
@@ -621,7 +695,9 @@ impl Index {
         }
         x.excluded = std::mem::take(&mut self.excluded);
         x.named = std::mem::take(&mut self.named);
+        x.paths = std::mem::take(&mut self.paths);
         x.skip = std::mem::take(&mut self.skip);
+        x.free = std::mem::take(&mut self.free);
         x.sums_old = self.sums_old;
         x.given = std::mem::take(&mut self.given);
         x.read_again = self.read_again;
@@ -890,6 +966,92 @@ mod tests {
         // and one that gets another name has to be read
         y.apply(&state(30, true, &[(5, "app")]), &mut t);
         assert!(y.read_again);
+    }
+
+    #[test]
+    fn a_left_out_folder_that_is_made_again_stays_out() {
+        let raw = fake::volume(&[
+            it(30, 5, "Work", true),
+            it(31, 30, "Cache", true),
+            it(32, 31, "old.tmp", false),
+            it(33, 30, "keep.txt", false),
+        ]);
+        let mut x = Index::build(raw, "C:", &["C:\\work\\cache".into()]);
+        let want = ["C:", "C:\\Work", "C:\\Work\\keep.txt"];
+        assert_eq!(paths(&x), want);
+        let mut t = Vec::new();
+        // deleted, and made again: now it has another record number
+        x.apply(&State { rec: 32, ..Default::default() }, &mut t);
+        x.apply(&State { rec: 31, ..Default::default() }, &mut t);
+        x.apply(&state(40, true, &[(30, "CACHE")]), &mut t);
+        x.apply(&state(41, false, &[(40, "new.tmp")]), &mut t);
+        x.refresh();
+        assert_eq!(paths(&x), want);
+        assert!(!x.read_again);
+        // a folder with things in it takes this name
+        x.apply(&State { rec: 40, ..Default::default() }, &mut t);
+        x.apply(&state(50, true, &[(30, "Other")]), &mut t);
+        x.apply(&state(51, false, &[(50, "f")]), &mut t);
+        x.apply(&state(50, true, &[(30, "cache")]), &mut t);
+        x.refresh();
+        assert_eq!(paths(&x), want);
+        assert!(!x.read_again);
+        // with another name it is wanted again, and what it holds has to be read
+        x.apply(&state(50, true, &[(30, "Cache2")]), &mut t);
+        assert!(x.read_again);
+    }
+
+    #[test]
+    fn tells_when_old_names_get_other_paths() {
+        let mut x = Index::build(fake::volume(&[it(30, 5, "A", true), it(31, 30, "f", false)]), "C:", &[]);
+        x.take_moved();
+        let mut t = Vec::new();
+        // new folders and files, and ones that go away, leave the others where they are
+        x.apply(&state(40, true, &[(5, "New")]), &mut t);
+        x.apply(&state(41, false, &[(40, "g")]), &mut t);
+        x.apply(&State { rec: 31, ..Default::default() }, &mut t);
+        x.refresh();
+        assert!(!x.take_moved());
+        x.apply(&State { rec: 41, ..Default::default() }, &mut t);
+        x.apply(&State { rec: 40, ..Default::default() }, &mut t);
+        x.refresh();
+        assert!(!x.take_moved());
+        // another name for a folder
+        x.apply(&state(30, true, &[(5, "B")]), &mut t);
+        x.refresh();
+        assert!(x.take_moved());
+        // a folder that comes after what it holds
+        x.apply(&state(51, false, &[(50, "early")]), &mut t);
+        x.refresh();
+        assert!(!x.take_moved());
+        x.apply(&state(50, true, &[(5, "Late")]), &mut t);
+        x.refresh();
+        assert!(x.take_moved());
+    }
+
+    #[test]
+    fn places_forget_whole_trees_and_use_their_numbers_again() {
+        let e = |name: &str, dir: bool| Entry { name: name.as_bytes().to_vec(), dir, size: 1, mtime: 1 };
+        let below = |p: &[&str]| p.iter().map(|n: &&str| n.as_bytes().to_vec()).collect::<Vec<_>>();
+        let mut x = Index::build(fake::volume(&[it(30, 5, "seed", false)]), "E:", &[]);
+        let mut t = Vec::new();
+        x.apply_folder(&[], &[e("a", true), e("z.txt", false)], &mut t);
+        x.apply_folder(&below(&["a"]), &[e("b", true), e("f", false)], &mut t);
+        x.apply_folder(&below(&["a", "b"]), &[e("c", true), e("g", false)], &mut t);
+        x.apply_folder(&below(&["a", "b", "c"]), &[e("h", false)], &mut t);
+        x.refresh();
+        assert_eq!(paths(&x).len(), 8);
+        let records = x.by_rec.len();
+        x.apply_folder(&[], &[e("z.txt", false)], &mut t);
+        x.refresh();
+        assert_eq!(paths(&x), ["E:", "E:\\z.txt"]);
+        x.apply_folder(&[], &[e("z.txt", false), e("new", true), e("n.txt", false)], &mut t);
+        x.apply_folder(&below(&["new"]), &[e("i", false)], &mut t);
+        x.refresh();
+        assert_eq!(paths(&x), ["E:", "E:\\n.txt", "E:\\new", "E:\\new\\i", "E:\\z.txt"]);
+        assert_eq!(x.by_rec.len(), records);
+        x.compact();
+        assert_eq!(paths(&x), ["E:", "E:\\n.txt", "E:\\new", "E:\\new\\i", "E:\\z.txt"]);
     }
 
     #[test]
