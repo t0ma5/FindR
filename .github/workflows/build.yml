@@ -1,0 +1,103 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+          - name: x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+    env:
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+      # Puts the C runtime into the program, so it also starts on a PC without the Visual C++ runtime.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Make sure the target is installed
+        run: rustup target add $env:CARGO_BUILD_TARGET
+
+      - name: Show versions
+        run: rustc -vV
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Name the program after the processor
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item "target/$env:CARGO_BUILD_TARGET/release/findr.exe" "dist/findr-${{ matrix.name }}.exe"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: findr-${{ matrix.name }}
+          path: dist/findr-${{ matrix.name }}.exe
+          if-no-files-found: error
+
+      # Shows warnings, but never fails the build.
+      - name: Clippy
+        continue-on-error: true
+        run: cargo clippy --release --all-targets -- -D warnings
+
+  release:
+    name: Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: findr-*
+          path: dist
+          merge-multiple: true
+
+      - name: Write checksums
+        run: |
+          Copy-Item assets/OFL.txt dist
+          $lines = foreach ($file in "findr-arm64.exe", "findr-x64.exe", "OFL.txt") {
+            $hash = (Get-FileHash "dist/$file" -Algorithm SHA256).Hash.ToLower()
+            "$hash  $file`n"
+          }
+          Set-Content dist/SHA256SUMS.txt ($lines -join "") -NoNewline
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: >
+          gh release create $env:GITHUB_REF_NAME
+          dist/findr-arm64.exe dist/findr-x64.exe dist/OFL.txt dist/SHA256SUMS.txt
+          --repo $env:GITHUB_REPOSITORY --verify-tag --title "FindR $env:GITHUB_REF_NAME" --generate-notes

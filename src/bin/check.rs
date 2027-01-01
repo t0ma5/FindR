@@ -1,0 +1,213 @@
+//! Tests against the real service, on real drives.
+//!
+//!   check read           reads all drives and measures searching
+//!   check live FOLDER    makes, renames, moves and deletes 10,000 files in FOLDER, and compares the index that
+//!                        followed along with one that is read fresh afterwards
+
+use findr_core::client::{follow, Event};
+use findr_core::index::Index;
+use findr_core::search::Query;
+use findr_core::store::{Sort, Store};
+use findr_core::sys;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::mpsc::{channel, Receiver};
+use std::time::{Duration, Instant};
+
+fn start(drive: &str) -> Receiver<Event> {
+    let (tx, rx) = channel();
+    let drive = drive.to_string();
+    std::thread::spawn(move || {
+        if let Err(e) = follow(&drive, &[], &mut |e| tx.send(e).is_ok()) {
+            let _ = tx.send(Event::Failed(drive.clone(), e.to_string()));
+        }
+    });
+    rx
+}
+
+fn whole(rx: &Receiver<Event>) -> Index {
+    match rx.recv().expect("the service closed the pipe") {
+        Event::Drive(x) => *x,
+        Event::Failed(d, e) => panic!("{d} {e}"),
+        _ => panic!("changes before the drive"),
+    }
+}
+
+fn read() {
+    let begin = Instant::now();
+    let drives = sys::ntfs_drives();
+    let rx: Vec<_> = drives.iter().map(|d| start(d)).collect();
+    let mut s = Store::new();
+    for r in &rx {
+        let x = whole(r);
+        println!("{} {} names after {:.0} ms", x.drive, x.len(), begin.elapsed().as_secs_f64() * 1e3);
+        s.put(x);
+    }
+    let t = Instant::now();
+    s.find(&Query::parse("a"), Sort::Date);
+    println!("first search {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+    let (private, peak) = sys::memory();
+    println!(
+        "{} items, index {:.1} MB, process {:.1} MB, highest {:.1} MB",
+        s.len(),
+        s.bytes() as f64 / 1e6,
+        private as f64 / 1e6,
+        peak as f64 / 1e6
+    );
+    for sort in [Sort::Date, Sort::Name, Sort::Size, Sort::Path] {
+        let t = Instant::now();
+        s.find(&Query::parse("zzzz"), sort);
+        println!("first time in order of {sort:?}: {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+    }
+    s.find(&Query::parse("a"), Sort::Date);
+    for text in ["a", "e", "re", "report", "c:", "config json", "cafe", "\"read me\"", "*.pdf", "*e*", "ext:jpg;png",
+        "windows system", "!e txt", "users\\d", "zzzqqqxxx", "a b c d e"]
+    {
+        let q = Query::parse(text);
+        let mut n = 0;
+        let mut times: Vec<f64> = (0..50)
+            .map(|_| {
+                let t = Instant::now();
+                n = s.find(&q, Sort::Date).len();
+                t.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        println!("{text:<20}{n:>9} results {:>7.2} ms, worst {:.2}", times[25], times[49]);
+    }
+    println!("process after searching {:.1} MB", sys::memory().0 as f64 / 1e6);
+}
+
+type List = BTreeMap<Vec<u8>, (u64, u32, bool)>;
+
+fn list(x: &mut Index) -> List {
+    x.refresh();
+    (0..x.len())
+        .filter(|&i| x.visible.has(i))
+        .map(|i| {
+            // Windows corrects the date of open files late, so dates are compared for the test folder only
+            (x.path(i), (x.size(i), x.mtime[i], x.is_dir(i)))
+        })
+        .collect()
+}
+
+fn live(folder: &str) {
+    let base = Path::new(folder).join("findr-live-test");
+    assert!(!base.exists(), "{} is already there", base.display());
+    let drive = folder[..2].to_uppercase();
+    let rx = start(&drive);
+    let mut x = whole(&rx);
+    println!("{drive} {} names", x.len());
+
+    let t = Instant::now();
+    let dir = |k: usize| base.join(format!("folder {}", k % 50));
+    for k in 0..50 {
+        std::fs::create_dir_all(dir(k).join("inner")).unwrap();
+    }
+    const N: usize = 10_000;
+    for k in 0..N {
+        std::fs::write(dir(k).join(format!("file {k} ä.txt")), vec![b'x'; k % 3000]).unwrap();
+    }
+    for k in (0..N).step_by(2) {
+        let old = dir(k).join(format!("file {k} ä.txt"));
+        std::fs::rename(&old, dir(k + 1).join(format!("moved {k}.txt"))).unwrap();
+    }
+    for k in (0..N).step_by(5) {
+        let odd = dir(k).join(format!("file {k} ä.txt"));
+        let p = if k % 2 == 0 { dir(k + 1).join(format!("moved {k}.txt")) } else { odd };
+        std::fs::remove_file(p).unwrap();
+    }
+    for k in (1..N).step_by(10) {
+        let p = dir(k).join(format!("file {k} ä.txt"));
+        // many names for one file, until they no longer fit into one record
+        for h in 0..if k % 1000 == 1 { 40 } else { 1 } {
+            std::fs::hard_link(&p, base.join(format!("link {k} {h} with a long name to fill the record.txt"))).unwrap();
+        }
+        std::fs::write(&p, b"other contents").unwrap();
+    }
+    // a whole folder with all it holds moves, one goes away
+    std::fs::rename(dir(3), dir(4).join("inner").join("was three")).unwrap();
+    std::fs::remove_dir_all(dir(7)).unwrap();
+    println!("changes made in {:.1} s", t.elapsed().as_secs_f64());
+
+    let t = Instant::now();
+    let batches = std::cell::Cell::new(0);
+    let mut touched = Vec::new();
+    let mut settle = |x: &mut Index, seconds: u64| {
+        let end = Instant::now() + Duration::from_secs(seconds);
+        while let Ok(e) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            match e {
+                Event::Changes(_, s) => {
+                    batches.set(batches.get() + 1);
+                    s.iter().for_each(|s| x.apply(s, &mut touched));
+                }
+                Event::Failed(_, e) => panic!("{e}"),
+                _ => {}
+            }
+        }
+    };
+    settle(&mut x, 3);
+    let mut fresh = whole(&start(&drive));
+    settle(&mut x, 1);
+    let (a, b) = (list(&mut x), list(&mut fresh));
+    println!("compared after {:.1} s, {} batches, {} and {} names", t.elapsed().as_secs_f64(), batches.get(), a.len(), b.len());
+
+    let inside = base.to_str().unwrap().to_lowercase();
+    let (mut here, mut wrong, mut elsewhere) = (0, 0, 0);
+    for k in a.keys().chain(b.keys().filter(|k| !a.contains_key(*k))) {
+        let name = String::from_utf8_lossy(k);
+        let ours = name.to_lowercase().starts_with(&inside);
+        here += ours as usize;
+        let (p, q) = (a.get(k), b.get(k));
+        let same = if ours { p == q } else { p.map(|v| v.2) == q.map(|v| v.2) };
+        if !same {
+            if ours {
+                wrong += 1;
+                if wrong < 10 {
+                    println!("  WRONG {name} followed {p:?} fresh {q:?}");
+                }
+            } else {
+                elsewhere += 1;
+            }
+        }
+    }
+    // and against the folder itself
+    let mut real = 0;
+    let mut todo = vec![base.clone()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(d).unwrap() {
+            let p = e.unwrap().path();
+            let m = std::fs::metadata(&p).unwrap();
+            real += 1;
+            let have = a.get(p.to_str().unwrap().as_bytes());
+            let size = if m.is_dir() { 0 } else { m.len() };
+            if have.is_none_or(|h| h.0 != size || h.2 != m.is_dir()) {
+                wrong += 1;
+                if wrong < 20 {
+                    println!("  WRONG {} is {size}, index has {have:?}", p.display());
+                }
+            }
+            if m.is_dir() {
+                todo.push(p);
+            }
+        }
+    }
+    println!("test folder: {here} names in the index, {} on the disk, {wrong} wrong", real + 1);
+    println!("rest of the drive: {elsewhere} differences (other programs kept working)");
+    std::fs::remove_dir_all(&base).unwrap();
+    settle(&mut x, 2);
+    let left = list(&mut x).keys().filter(|k| String::from_utf8_lossy(k).to_lowercase().starts_with(&inside)).count();
+    println!("after deleting the test folder {left} names are left of it");
+    if wrong > 0 || left > 0 || here != real + 1 {
+        std::process::exit(1);
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    match (args.get(1).map(String::as_str), args.get(2)) {
+        (Some("read"), _) => read(),
+        (Some("live"), Some(folder)) => live(folder),
+        _ => eprintln!("check read | check live FOLDER"),
+    }
+}

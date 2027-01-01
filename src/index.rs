@@ -1,0 +1,798 @@
+//! The index of one drive: flat arrays that only grow at the end, and take changes while the app runs.
+//!
+//! A "slot" is one name of one file. Parents are stored as file record numbers, not as slots, so renaming or moving a
+//! folder touches only the folder itself. A renamed file gets a new slot and the old one is marked dead; `compact`
+//! clears them away. All slots of one file lie next to each other.
+
+use crate::ntfs::{RawVolume, DIR, LIVE, NONE, ROOT};
+use crate::sys;
+use crate::wire::State;
+
+const BIG: u32 = u32::MAX;
+/// Records below this belong to the file system itself ($MFT and so on), except the root.
+const FIRST_USER: u32 = 24;
+const PAD: usize = 64;
+
+/// Adds to a big vector without doubling it: at most 3% stays unused.
+fn push<T>(v: &mut Vec<T>, x: T) {
+    room(v, 1);
+    v.push(x);
+}
+fn room<T>(v: &mut Vec<T>, n: usize) {
+    if v.capacity() - v.len() < n {
+        v.reserve_exact(n + v.len() / 32 + 256);
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct Bits(pub Vec<u64>);
+
+impl Bits {
+    pub fn new(n: usize) -> Bits {
+        Bits(vec![0; n.div_ceil(64)])
+    }
+    #[inline(always)]
+    pub fn has(&self, i: usize) -> bool {
+        self.0.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 != 0)
+    }
+    pub fn add(&mut self, i: usize) {
+        if i / 64 >= self.0.len() {
+            self.0.resize(i / 64 + 1, 0);
+        }
+        self.0[i / 64] |= 1 << (i % 64);
+    }
+    pub fn remove(&mut self, i: usize) {
+        if let Some(w) = self.0.get_mut(i / 64) {
+            *w &= !(1 << (i % 64));
+        }
+    }
+    pub fn count(&self) -> usize {
+        self.0.iter().map(|b| b.count_ones() as usize).sum()
+    }
+}
+
+/// Names one after another, each followed by a zero byte, with 64 zero bytes at the end for the vector code.
+pub struct Names {
+    pub text: Vec<u8>,
+    /// Where each name starts, and one more entry for the end.
+    pub off: Vec<u32>,
+}
+
+impl Names {
+    fn with_capacity(bytes: usize, n: usize) -> Names {
+        let mut text = Vec::with_capacity(bytes + PAD);
+        text.resize(PAD, 0);
+        let mut off = Vec::with_capacity(n + 1);
+        off.push(0);
+        Names { text, off }
+    }
+    fn push(&mut self, name: &[u8]) {
+        room(&mut self.text, name.len() + 1);
+        self.text.truncate(self.text.len() - PAD);
+        self.text.extend_from_slice(name);
+        self.text.push(0);
+        push(&mut self.off, self.text.len() as u32);
+        self.text.resize(self.text.len() + PAD, 0);
+    }
+    pub fn len(&self) -> usize {
+        self.off.len() - 1
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn get(&self, i: usize) -> &[u8] {
+        &self.text[self.off[i] as usize..self.off[i + 1] as usize - 1]
+    }
+}
+
+pub struct Index {
+    pub drive: String,
+    pub names: Names,
+    /// Plain copies of the names that have letters outside ASCII, and which slots they belong to.
+    pub plain: Names,
+    pub plain_slot: Vec<u32>,
+    /// Record number of the folder a slot is in.
+    pub parent: Vec<u32>,
+    size: Vec<u32>,
+    /// Sizes of 4 GB and more.
+    big: std::collections::HashMap<u32, u64>,
+    pub mtime: Vec<u32>,
+    pub rec: Vec<u32>,
+    /// First slot of each file.
+    pub by_rec: Vec<u32>,
+    dirs: Bits,
+    dead: Bits,
+    dead_count: usize,
+    /// Slots that are alive and whose folders lead up to the root.
+    pub visible: Bits,
+    /// Folder slots, each after the folder it is in.
+    pub dir_order: Vec<u32>,
+    /// Records of the folders in `dir_order`.
+    reached: Bits,
+    stale: bool,
+    /// Records of folders the user doesn't want, and the folders in them.
+    excluded: Bits,
+    /// A folder came out of an excluded one: what is in it is not known.
+    pub read_again: bool,
+}
+
+/// Lower case, without accents. Both names and search words go through this.
+pub fn simplify(name: &[u16], tmp: &mut Vec<u16>, out: &mut Vec<u8>) {
+    sys::decompose(name, tmp);
+    for c in char::decode_utf16(tmp.iter().copied()) {
+        let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
+        let whole = match c {
+            '\u{300}'..='\u{36F}' => continue,
+            'ø' | 'Ø' => "o",
+            'ł' | 'Ł' => "l",
+            'đ' | 'Đ' => "d",
+            'ı' => "i",
+            'ß' | 'ẞ' => "ss",
+            'æ' | 'Æ' => "ae",
+            'œ' | 'Œ' => "oe",
+            _ => {
+                for l in c.to_lowercase() {
+                    let mut b = [0u8; 4];
+                    out.extend_from_slice(l.encode_utf8(&mut b).as_bytes());
+                }
+                continue;
+            }
+        };
+        out.extend_from_slice(whole.as_bytes());
+    }
+}
+
+/// UTF-8 back to UTF-16, with the broken surrogates that `ntfs::push_utf8` kept.
+pub fn to_utf16(name: &[u8]) -> Vec<u16> {
+    if let Ok(s) = std::str::from_utf8(name) {
+        return s.encode_utf16().collect();
+    }
+    let mut out = Vec::with_capacity(name.len());
+    let mut rest = name;
+    while !rest.is_empty() {
+        let good = match std::str::from_utf8(rest) {
+            Ok(_) => rest.len(),
+            Err(e) => e.valid_up_to(),
+        };
+        out.extend(std::str::from_utf8(&rest[..good]).unwrap_or_default().encode_utf16());
+        rest = &rest[good..];
+        if let [a, b, c, ..] = *rest {
+            out.push((a as u16 & 15) << 12 | (b as u16 & 63) << 6 | c as u16 & 63);
+            rest = &rest[3..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+impl Index {
+    fn empty(drive: &str, records: usize, n: usize, bytes: usize) -> Index {
+        Index {
+            drive: drive.to_string(),
+            names: Names::with_capacity(bytes, n),
+            plain: Names::with_capacity(0, 0),
+            plain_slot: Vec::new(),
+            parent: Vec::with_capacity(n),
+            size: Vec::with_capacity(n),
+            big: Default::default(),
+            mtime: Vec::with_capacity(n),
+            rec: Vec::with_capacity(n),
+            by_rec: vec![NONE; records],
+            dirs: Bits::new(n),
+            dead: Bits::new(n),
+            dead_count: 0,
+            visible: Bits::default(),
+            dir_order: Vec::new(),
+            reached: Bits::default(),
+            stale: true,
+            excluded: Bits::default(),
+            read_again: false,
+        }
+    }
+
+    /// `exclude` holds full folder paths; they are left out with all they contain.
+    pub fn build(raw: RawVolume, drive: &str, exclude: &[String]) -> Index {
+        let records = raw.flags.len();
+        let text_of = |n: &crate::ntfs::RawName| &raw.text[n.off as usize..n.off as usize + n.len as usize];
+        let flags = |r: u32| raw.flags.get(r as usize).copied().unwrap_or(0);
+        let wanted = |r: u32| flags(r) & LIVE != 0 && (r >= FIRST_USER || r == ROOT);
+
+        let mut excluded = Bits::default();
+        let here: Vec<_> = exclude
+            .iter()
+            .filter_map(|p| p.trim_end_matches('\\').split_once('\\'))
+            .filter(|(d, _)| d.eq_ignore_ascii_case(drive))
+            .collect();
+        if !here.is_empty() {
+            let mut up = vec![NONE; records];
+            let mut dirs = Vec::new();
+            for n in raw.names.iter().filter(|n| wanted(n.rec) && flags(n.rec) & DIR != 0 && n.rec != ROOT) {
+                up[n.rec as usize] = n.parent;
+                dirs.push(n);
+            }
+            for (_, path) in here {
+                let end = path.split('\\').try_fold(ROOT, |at, part| {
+                    let part = part.to_lowercase();
+                    let same = |n: &&&crate::ntfs::RawName| {
+                        n.parent == at && String::from_utf8_lossy(text_of(n)).to_lowercase() == part
+                    };
+                    dirs.iter().find(same).map(|n| n.rec)
+                });
+                if let Some(r) = end {
+                    excluded.add(r as usize);
+                }
+            }
+            for n in &dirs {
+                let mut way = vec![n.rec as usize];
+                while let Some(&p) = up.get(*way.last().unwrap()) {
+                    if excluded.has(*way.last().unwrap()) {
+                        way.iter().for_each(|&r| excluded.add(r));
+                        break;
+                    }
+                    if p == NONE || way.len() > 4096 {
+                        break;
+                    }
+                    way.push(p as usize);
+                }
+            }
+        }
+
+        let mut order: Vec<u32> = (0..raw.names.len() as u32)
+            .filter(|&i| {
+                let n = &raw.names[i as usize];
+                wanted(n.rec) && !excluded.has(n.rec as usize) && !excluded.has(n.parent as usize)
+            })
+            .collect();
+        order.sort_by_key(|&i| raw.names[i as usize].rec);
+        let bytes = order.iter().map(|&i| raw.names[i as usize].len as usize + 1).sum();
+        let mut x = Index::empty(drive, records, order.len(), bytes);
+        x.excluded = excluded;
+        let mut tmp = (Vec::new(), Vec::new());
+        for &i in &order {
+            let n = &raw.names[i as usize];
+            let r = n.rec as usize;
+            x.append(n.rec, n.parent, text_of(n), raw.flags[r] & DIR != 0, raw.size[r], raw.mtime[r], &mut tmp);
+        }
+        x.refresh();
+        x
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append(&mut self, rec: u32, parent: u32, name: &[u8], dir: bool, size: u64, mtime: u32, tmp: &mut (Vec<u16>, Vec<u8>)) {
+        let slot = self.parent.len() as u32;
+        let drive = self.drive.clone();
+        let name = if rec == ROOT { drive.as_bytes() } else { name };
+        self.names.push(name);
+        if !name.is_ascii() {
+            tmp.1.clear();
+            simplify(&to_utf16(name), &mut tmp.0, &mut tmp.1);
+            self.plain.push(&tmp.1);
+            push(&mut self.plain_slot, slot);
+        }
+        push(&mut self.parent, parent);
+        push(&mut self.size, 0);
+        self.set_size(slot, if dir { 0 } else { size });
+        push(&mut self.mtime, mtime);
+        push(&mut self.rec, rec);
+        if rec as usize >= self.by_rec.len() {
+            let n = rec as usize + 1 - self.by_rec.len();
+            room(&mut self.by_rec, n);
+            self.by_rec.resize(rec as usize + 1, NONE);
+        }
+        if self.by_rec[rec as usize] == NONE {
+            self.by_rec[rec as usize] = slot;
+        }
+        if dir {
+            self.dirs.add(slot as usize);
+            self.stale = true;
+        } else if self.reached.has(parent as usize) {
+            self.visible.add(slot as usize);
+        }
+    }
+
+    fn set_size(&mut self, slot: u32, size: u64) {
+        self.size[slot as usize] = if size >= BIG as u64 {
+            self.big.insert(slot, size);
+            BIG
+        } else {
+            size as u32
+        };
+    }
+
+    /// All slots of a file.
+    fn slots(&self, rec: u32) -> std::ops::Range<usize> {
+        match self.by_rec.get(rec as usize) {
+            Some(&first) if first != NONE => {
+                let first = first as usize;
+                first..first + self.rec[first..].iter().take_while(|&&r| r == rec).count()
+            }
+            _ => 0..0,
+        }
+    }
+
+    /// Takes over how a file looks now. Slots whose size or date changed, and new ones, go to `touched`.
+    pub fn apply(&mut self, s: &State, touched: &mut Vec<u32>) {
+        let rec = s.rec;
+        if rec < FIRST_USER && rec != ROOT {
+            return;
+        }
+        let old = self.slots(rec);
+        if rec == ROOT {
+            if let (Some(slot), false) = (old.clone().next(), s.names.is_empty()) {
+                self.mtime[slot] = s.mtime;
+                touched.push(slot as u32);
+            }
+            return;
+        }
+        let was_excluded = self.excluded.has(rec as usize);
+        let keep: Vec<_> = s.names.iter().filter(|(p, _)| !self.excluded.has(*p as usize)).collect();
+        if s.names.is_empty() || !s.dir {
+            self.excluded.remove(rec as usize);
+        } else if keep.is_empty() {
+            self.excluded.add(rec as usize);
+        } else if was_excluded {
+            // an excluded folder itself lies in a wanted one and stays out; one that was moved out is new to us
+            return;
+        }
+
+        let same = old.len() == keep.len()
+            && !old.is_empty()
+            && self.dirs.has(old.start) == s.dir
+            && old.clone().zip(&keep).all(|(i, (p, n))| self.parent[i] == *p && self.names.get(i) == &n[..]);
+        if same {
+            let size = if s.dir { 0 } else { s.size };
+            for i in old {
+                if self.size(i) != size || self.mtime[i] != s.mtime {
+                    self.set_size(i as u32, size);
+                    self.mtime[i] = s.mtime;
+                    touched.push(i as u32);
+                }
+            }
+            return;
+        }
+        if !old.is_empty() {
+            self.stale |= self.dirs.has(old.start);
+            self.by_rec[rec as usize] = NONE;
+            for i in old {
+                self.dead.add(i);
+                self.visible.remove(i);
+                self.dead_count += 1;
+            }
+        }
+        let mut tmp = (Vec::new(), Vec::new());
+        for (p, n) in keep {
+            touched.push(self.len() as u32);
+            self.append(rec, *p, n, s.dir, s.size, s.mtime, &mut tmp);
+        }
+    }
+
+    /// Brings the folder order up to date. Cheap when no folder has changed; call it before a search.
+    /// True when folders did change.
+    pub fn refresh(&mut self) -> bool {
+        if !std::mem::take(&mut self.stale) {
+            return false;
+        }
+        const UNKNOWN: u16 = u16::MAX;
+        const LOST: u16 = u16::MAX - 1;
+        let records = self.by_rec.len();
+        let mut depth = vec![UNKNOWN; records];
+        if self.by_rec.get(ROOT as usize).is_some_and(|&s| s != NONE) {
+            depth[ROOT as usize] = 0;
+        }
+        let dirs: Vec<u32> = (0..self.len()).filter(|&i| self.dirs.has(i) && !self.dead.has(i)).map(|i| i as u32).collect();
+        let mut way = Vec::new();
+        for &slot in &dirs {
+            let mut at = self.rec[slot as usize] as usize;
+            way.clear();
+            let mut d = loop {
+                if depth[at] != UNKNOWN {
+                    break depth[at];
+                }
+                way.push(at);
+                let s = self.by_rec[at];
+                if s == NONE || !self.dirs.has(s as usize) || way.len() > 4096 {
+                    break LOST;
+                }
+                at = self.parent[s as usize] as usize;
+                if at >= records {
+                    break LOST;
+                }
+            };
+            for &w in way.iter().rev() {
+                d = if d >= LOST - 1 { LOST } else { d + 1 };
+                depth[w] = d;
+            }
+        }
+        // counting sort by depth
+        let deepest = dirs.iter().map(|&s| depth[self.rec[s as usize] as usize]).filter(|&d| d < LOST).max().unwrap_or(0);
+        let mut place = vec![0usize; deepest as usize + 2];
+        let depth_of = |s: u32| depth[self.rec[s as usize] as usize];
+        for &s in dirs.iter().filter(|&&s| depth_of(s) < LOST) {
+            place[depth_of(s) as usize + 1] += 1;
+        }
+        for i in 1..place.len() {
+            place[i] += place[i - 1];
+        }
+        let mut order = vec![0; *place.last().unwrap()];
+        let mut reached = Bits::new(records);
+        for &s in dirs.iter().filter(|&&s| depth_of(s) < LOST) {
+            let p = &mut place[depth_of(s) as usize];
+            order[*p] = s;
+            *p += 1;
+            reached.add(self.rec[s as usize] as usize);
+        }
+        let mut visible = Bits::new(self.len());
+        for (w, chunk) in self.parent.chunks(64).enumerate() {
+            let mut b = 0u64;
+            for (k, &p) in chunk.iter().enumerate() {
+                b |= (reached.has(p as usize) as u64) << k;
+            }
+            visible.0[w] = b & !self.dead.0.get(w).copied().unwrap_or(0);
+        }
+        self.dir_order = order;
+        self.reached = reached;
+        self.visible = visible;
+        true
+    }
+
+    /// Worth it when a good part of the slots is dead.
+    pub fn wants_compact(&self) -> bool {
+        self.dead_count > 20_000.max(self.len() / 8)
+    }
+
+    /// Builds the arrays anew without the dead slots. Slot numbers change.
+    pub fn compact(&mut self) {
+        let keep = |x: &Index| (0..x.len()).filter(|&i| !x.dead.has(i)).collect::<Vec<_>>();
+        let keep = keep(self);
+        let bytes = keep.iter().map(|&i| self.names.get(i).len() + 1).sum();
+        let mut x = Index::empty(&self.drive, self.by_rec.len(), keep.len(), bytes);
+        let mut tmp = (Vec::new(), Vec::new());
+        for i in keep {
+            x.append(self.rec[i], self.parent[i], self.names.get(i), self.dirs.has(i), self.size(i), self.mtime[i], &mut tmp);
+        }
+        x.excluded = std::mem::take(&mut self.excluded);
+        x.read_again = self.read_again;
+        x.refresh();
+        *self = x;
+    }
+
+    pub fn len(&self) -> usize {
+        self.parent.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn is_dir(&self, i: usize) -> bool {
+        self.dirs.has(i)
+    }
+    pub fn is_dead(&self, i: usize) -> bool {
+        self.dead.has(i)
+    }
+    pub fn dir_bits(&self) -> &Bits {
+        &self.dirs
+    }
+
+    pub fn size(&self, i: usize) -> u64 {
+        match self.size[i] {
+            BIG => self.big.get(&(i as u32)).copied().unwrap_or(BIG as u64),
+            s => s as u64,
+        }
+    }
+
+    /// The slot of the folder a slot is in.
+    pub fn above(&self, i: usize) -> Option<usize> {
+        let s = *self.by_rec.get(self.parent[i] as usize)?;
+        (s != NONE && s as usize != i).then_some(s as usize)
+    }
+
+    /// The name as the search sees it: the plain copy if there is one.
+    pub fn search_name(&self, i: usize) -> &[u8] {
+        let name = self.names.get(i);
+        if name.is_ascii() {
+            return name;
+        }
+        self.plain_slot.binary_search(&(i as u32)).map_or(name, |k| self.plain.get(k))
+    }
+
+    /// The folder a slot is in, as a path: "C:\Users". Empty for the drive itself.
+    pub fn folder(&self, i: usize) -> Vec<u8> {
+        let mut chain = Vec::new();
+        let mut at = i;
+        while let Some(up) = self.above(at) {
+            chain.push(up);
+            at = up;
+            if chain.len() > 4096 {
+                break;
+            }
+        }
+        let mut out = Vec::new();
+        for (k, &c) in chain.iter().rev().enumerate() {
+            if k > 0 {
+                out.push(b'\\');
+            }
+            out.extend_from_slice(self.names.get(c));
+        }
+        out
+    }
+
+    pub fn path(&self, i: usize) -> Vec<u8> {
+        let mut p = self.folder(i);
+        if !p.is_empty() {
+            p.push(b'\\');
+        }
+        p.extend_from_slice(self.names.get(i));
+        p
+    }
+
+    pub fn bytes(&self) -> usize {
+        let v = |v: &Vec<u32>| v.capacity() * 4;
+        let b = |b: &Bits| b.0.capacity() * 8;
+        self.names.text.capacity()
+            + v(&self.names.off)
+            + self.plain.text.capacity()
+            + v(&self.plain.off)
+            + [&self.plain_slot, &self.parent, &self.size, &self.mtime, &self.rec, &self.by_rec, &self.dir_order]
+                .into_iter()
+                .map(v)
+                .sum::<usize>()
+            + [&self.dirs, &self.dead, &self.visible, &self.reached, &self.excluded].into_iter().map(b).sum::<usize>()
+    }
+}
+
+/// Made-up drives for the tests.
+#[doc(hidden)]
+pub mod fake {
+    use crate::ntfs::{RawName, RawVolume, DIR, LIVE, ROOT};
+
+    pub struct Rng(pub u64);
+    impl Rng {
+        pub fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        pub fn below(&mut self, n: usize) -> usize {
+            (self.next() >> 20) as usize % n
+        }
+    }
+
+    pub fn date(rec: u32) -> u32 {
+        1_600_000_000 + (rec.wrapping_mul(2_654_435_761) >> 4)
+    }
+
+    /// Entries of (record, parent record, name, folder?). Record 5 is the root.
+    pub fn volume(items: &[(u32, u32, String, bool)]) -> RawVolume {
+        let records = items.iter().map(|i| i.0).max().unwrap_or(0).max(ROOT) as usize + 1;
+        let mut v = RawVolume {
+            size: vec![0; records],
+            mtime: vec![0; records],
+            flags: vec![0; records],
+            ..Default::default()
+        };
+        let mut add = |rec: u32, parent: u32, name: &str, dir: bool| {
+            v.flags[rec as usize] = LIVE | if dir { DIR } else { 0 };
+            v.size[rec as usize] = rec as u64 * 1000;
+            v.mtime[rec as usize] = date(rec);
+            v.names.push(RawName { rec, parent, off: v.text.len() as u32, len: name.len() as u16 });
+            v.text.extend_from_slice(name.as_bytes());
+        };
+        add(ROOT, ROOT, ".", true);
+        for (rec, parent, name, dir) in items {
+            add(*rec, *parent, name, *dir);
+        }
+        v
+    }
+
+    pub fn name(r: &mut Rng, dir: bool) -> String {
+        const WORDS: [&str; 24] = [
+            "report", "Cute", "cat", "Café", "photo", "IMG", "index", "module", "test", "Sää", "config", "data",
+            "Kesä", "lib", "node", "read", "me", "final", "Привет", "draft", "x", "2026", "Ångström", "build",
+        ];
+        const GAPS: [&str; 5] = ["-", "_", " ", ".", ""];
+        const EXT: [&str; 8] = [".txt", ".pdf", ".JPG", ".rs", ".dll", ".mp3", "", ".json"];
+        let mut name = String::new();
+        for w in 0..1 + r.below(4) {
+            if w > 0 {
+                name.push_str(GAPS[r.below(5)]);
+            }
+            name.push_str(WORDS[r.below(24)]);
+        }
+        if r.below(3) == 0 {
+            name.push_str(&r.below(100_000).to_string());
+        }
+        if !dir {
+            name.push_str(EXT[r.below(8)]);
+        }
+        name
+    }
+
+    pub fn items(n: usize, seed: u64) -> Vec<(u32, u32, String, bool)> {
+        let mut r = Rng(seed | 1);
+        let mut items = Vec::with_capacity(n);
+        let mut folders = vec![ROOT];
+        for k in 0..n {
+            let rec = 24 + k as u32;
+            let dir = r.below(8) == 0;
+            let name = name(&mut r, dir);
+            // mostly recent folders, so the tree gets deep
+            let from = folders.len().saturating_sub(400);
+            let parent = folders[from + r.below(folders.len() - from)];
+            if dir {
+                folders.push(rec);
+            }
+            items.push((rec, parent, name, dir));
+        }
+        items
+    }
+
+    pub fn random(n: usize, seed: u64) -> RawVolume {
+        volume(&items(n, seed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn it(rec: u32, parent: u32, name: &str, dir: bool) -> (u32, u32, String, bool) {
+        (rec, parent, name.to_string(), dir)
+    }
+
+    fn paths(x: &Index) -> Vec<String> {
+        let mut p: Vec<_> =
+            (0..x.len()).filter(|&i| x.visible.has(i)).map(|i| String::from_utf8(x.path(i)).unwrap()).collect();
+        p.sort();
+        p
+    }
+
+    fn state(rec: u32, dir: bool, names: &[(u32, &str)]) -> State {
+        let names = names.iter().map(|(p, n)| (*p, n.as_bytes().to_vec())).collect();
+        State { rec, dir, size: 1, mtime: 2, names }
+    }
+
+    #[test]
+    fn builds_paths_hard_links_and_exclusions() {
+        let raw = fake::volume(&[
+            it(30, 31, "deep.txt", false), // child before its folder
+            it(31, 32, "Inner", true),
+            it(32, 5, "Outer", true),
+            it(30, 5, "link.txt", false),
+            it(40, 5, "Windows", true),
+            it(41, 40, "gone.dll", false),
+            it(42, 40, "Deep", true),
+            it(43, 42, "gone.sys", false),
+            it(50, 999, "orphan", false),
+            it(11, 5, "$Extend", true),
+            it(60, 11, "$UsnJrnl", false),
+        ]);
+        let mut x = Index::build(raw, "C:", &["C:\\windows\\".into(), "D:\\Outer".into()]);
+        let want = ["C:", "C:\\Outer", "C:\\Outer\\Inner", "C:\\Outer\\Inner\\deep.txt", "C:\\link.txt"];
+        assert_eq!(paths(&x), want);
+        // new things in an excluded folder stay out, also below new folders
+        let mut t = Vec::new();
+        x.apply(&state(70, true, &[(42, "New")]), &mut t);
+        x.apply(&state(71, false, &[(70, "still gone.txt")]), &mut t);
+        x.refresh();
+        assert_eq!(paths(&x), want);
+        assert!(t.is_empty());
+    }
+
+    #[test]
+    fn folder_moves_take_everything_along() {
+        let mut x = Index::build(
+            fake::volume(&[it(30, 5, "A", true), it(31, 30, "B", true), it(32, 31, "f", false), it(33, 5, "Z", true)]),
+            "C:",
+            &[],
+        );
+        let mut t = Vec::new();
+        x.apply(&state(30, true, &[(33, "A2")]), &mut t);
+        x.refresh();
+        assert_eq!(paths(&x), ["C:", "C:\\Z", "C:\\Z\\A2", "C:\\Z\\A2\\B", "C:\\Z\\A2\\B\\f"]);
+        // a file whose folder isn't known yet shows up when the folder does
+        x.apply(&state(41, false, &[(40, "early")]), &mut t);
+        x.refresh();
+        assert!(!paths(&x).iter().any(|p| p.contains("early")));
+        x.apply(&state(40, true, &[(5, "Late")]), &mut t);
+        x.refresh();
+        assert!(paths(&x).contains(&"C:\\Late\\early".to_string()));
+    }
+
+    #[test]
+    fn big_sizes_survive() {
+        let mut raw = fake::volume(&[it(30, 5, "a", false), it(31, 5, "b", false)]);
+        raw.size[30] = 5_000_000_000;
+        raw.size[31] = u32::MAX as u64;
+        let mut x = Index::build(raw, "C:", &[]);
+        assert_eq!((x.size(1), x.size(2)), (5_000_000_000, u32::MAX as u64));
+        x.compact();
+        assert_eq!((x.size(1), x.size(2)), (5_000_000_000, u32::MAX as u64));
+    }
+
+    /// Thousands of random changes must end with the same index as a fresh one.
+    #[test]
+    fn changes_equal_a_fresh_build() {
+        let mut r = fake::Rng(99);
+        let mut truth: BTreeMap<u32, (u32, String, bool)> =
+            fake::items(3000, 5).into_iter().map(|(r, p, n, d)| (r, (p, n, d))).collect();
+        let mut x = Index::build(fake::random(3000, 5), "C:", &[]);
+        let fresh = |t: &BTreeMap<u32, (u32, String, bool)>| {
+            let items: Vec<_> = t.iter().map(|(r, (p, n, d))| (*r, *p, n.clone(), *d)).collect();
+            Index::build(fake::volume(&items), "C:", &[])
+        };
+        let list = |x: &Index| {
+            let mut v: Vec<_> = (0..x.len())
+                .filter(|&i| x.visible.has(i))
+                .map(|i| (x.path(i), x.size(i), x.mtime[i], x.is_dir(i), x.search_name(i).to_vec()))
+                .collect();
+            v.sort();
+            v
+        };
+        let mut touched = Vec::new();
+        for round in 0..40 {
+            for _ in 0..200 {
+                let rec = 24 + r.below(5000) as u32;
+                let parent = 24 + r.below(5000) as u32;
+                let is_dir = truth.get(&rec).map_or(r.below(4) == 0, |t| t.2);
+                if r.below(3) == 0 && !is_dir {
+                    truth.remove(&rec);
+                    x.apply(&State { rec, ..Default::default() }, &mut touched);
+                    continue;
+                }
+                // a folder can't go into itself
+                let mut at = parent;
+                let ok = loop {
+                    match truth.get(&at) {
+                        Some((up, _, true)) if at != rec => at = *up,
+                        _ => break at == ROOT,
+                    }
+                };
+                if !ok {
+                    continue;
+                }
+                let name = fake::name(&mut r, is_dir);
+                x.apply(
+                    &State {
+                        rec,
+                        dir: is_dir,
+                        size: rec as u64 * 1000,
+                        mtime: fake::date(rec),
+                        names: vec![(parent, name.clone().into_bytes())],
+                    },
+                    &mut touched,
+                );
+                truth.insert(rec, (parent, name, is_dir));
+            }
+            x.refresh();
+            assert_eq!(list(&x), list(&fresh(&truth)), "round {round}");
+            if round % 7 == 6 {
+                x.compact();
+                assert_eq!(x.dead_count, 0);
+                assert_eq!(list(&x), list(&fresh(&truth)), "after compact, round {round}");
+            }
+        }
+    }
+
+    #[test]
+    fn simplifies() {
+        let s = |t: &str| {
+            let (mut tmp, mut out) = (Vec::new(), Vec::new());
+            simplify(&t.encode_utf16().collect::<Vec<_>>(), &mut tmp, &mut out);
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(s("The best CAFÉS"), "the best cafes");
+        assert_eq!(s("cafe\u{301}"), "cafe");
+        assert_eq!(s("SÄÄ Øl Straße İ"), "saa ol strasse i");
+        assert_eq!(s("ПРИВЕТ"), "привет");
+    }
+
+    #[test]
+    fn broken_names_come_back() {
+        let units = [b'a' as u16, 0xD800, b'b' as u16, 0xE4];
+        let mut b = Vec::new();
+        crate::ntfs::push_utf8(units.into_iter(), &mut b);
+        assert_eq!(to_utf16(&b), units);
+    }
+}

@@ -1,0 +1,11 @@
+//! FindR without its window: the file table reader, the service, the index and the search.
+
+pub mod client;
+pub mod index;
+pub mod ntfs;
+pub mod pool;
+pub mod search;
+pub mod service;
+pub mod store;
+pub mod sys;
+pub mod wire;

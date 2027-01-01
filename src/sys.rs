@@ -1,0 +1,441 @@
+//! Windows calls for the index, the service and the pipe, declared by hand.
+
+use std::ffi::c_void;
+use std::io;
+use std::ptr::{null, null_mut};
+
+pub type Handle = *mut c_void;
+pub const INVALID: Handle = -1isize as Handle;
+
+#[repr(C)]
+struct Overlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    event: Handle,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct MemoryCounters {
+    cb: u32,
+    page_faults: u32,
+    peak_working_set: usize,
+    working_set: usize,
+    quota: [usize; 4],
+    pagefile: usize,
+    peak_pagefile: usize,
+    private: usize,
+}
+
+#[repr(C)]
+struct SecurityAttributes {
+    len: u32,
+    descriptor: *mut c_void,
+    inherit: i32,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateFileW(n: *const u16, access: u32, share: u32, s: *const c_void, disp: u32, flags: u32, t: Handle) -> Handle;
+    fn CloseHandle(h: Handle) -> i32;
+    fn ReadFile(h: Handle, buf: *mut u8, len: u32, read: *mut u32, ov: *mut Overlapped) -> i32;
+    fn WriteFile(h: Handle, buf: *const u8, len: u32, done: *mut u32, ov: *mut Overlapped) -> i32;
+    fn DeviceIoControl(
+        h: Handle,
+        code: u32,
+        input: *const c_void,
+        input_len: u32,
+        output: *mut c_void,
+        output_len: u32,
+        returned: *mut u32,
+        ov: *mut Overlapped,
+    ) -> i32;
+    fn GetCurrentProcess() -> Handle;
+    fn K32GetProcessMemoryInfo(h: Handle, out: *mut MemoryCounters, len: u32) -> i32;
+    fn FoldStringW(flags: u32, src: *const u16, len: i32, dst: *mut u16, cap: i32) -> i32;
+    fn CreateNamedPipeW(
+        name: *const u16,
+        open: u32,
+        mode: u32,
+        max: u32,
+        out_buf: u32,
+        in_buf: u32,
+        timeout: u32,
+        s: *const SecurityAttributes,
+    ) -> Handle;
+    fn ConnectNamedPipe(h: Handle, ov: *mut Overlapped) -> i32;
+    fn WaitNamedPipeW(name: *const u16, ms: u32) -> i32;
+    fn GetLogicalDrives() -> u32;
+    fn GetDriveTypeW(root: *const u16) -> u32;
+    fn GetVolumeInformationW(
+        root: *const u16,
+        label: *mut u16,
+        label_len: u32,
+        serial: *mut u32,
+        max: *mut u32,
+        flags: *mut u32,
+        fs: *mut u16,
+        fs_len: u32,
+    ) -> i32;
+    fn LocalFree(p: *mut c_void) -> *mut c_void;
+    fn OpenFileById(v: Handle, id: *const FileId, access: u32, share: u32, s: *const c_void, flags: u32) -> Handle;
+    fn GetFileInformationByHandle(h: Handle, out: *mut [u32; 13]) -> i32;
+}
+
+#[repr(C)]
+struct FileId {
+    len: u32,
+    kind: u32,
+    id: u64,
+    unused: u64,
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQueryInformationFile(h: Handle, status: *mut [usize; 2], out: *mut c_void, len: u32, class: u32) -> i32;
+}
+
+#[link(name = "advapi32", kind = "raw-dylib")]
+extern "system" {
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        text: *const u16,
+        revision: u32,
+        out: *mut *mut c_void,
+        size: *mut u32,
+    ) -> i32;
+    fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
+    fn GetTokenInformation(t: Handle, class: u32, out: *mut c_void, len: u32, need: *mut u32) -> i32;
+    fn ConvertSidToStringSidW(sid: *const c_void, out: *mut *mut u16) -> i32;
+}
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+fn check(ok: i32) -> io::Result<()> {
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// A handle that closes itself.
+pub struct Owned(pub Handle);
+unsafe impl Send for Owned {}
+unsafe impl Sync for Owned {}
+impl Drop for Owned {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+impl Owned {
+    fn new(h: Handle) -> io::Result<Owned> {
+        if h == INVALID || h.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Owned(h))
+        }
+    }
+
+    fn control(&self, code: u32, input: &[u8], output: &mut [u8]) -> io::Result<usize> {
+        let mut got = 0u32;
+        check(unsafe {
+            DeviceIoControl(
+                self.0,
+                code,
+                input.as_ptr().cast(),
+                input.len() as u32,
+                output.as_mut_ptr().cast(),
+                output.len() as u32,
+                &mut got,
+                null_mut(),
+            )
+        })?;
+        Ok(got as usize)
+    }
+}
+
+pub struct Journal {
+    pub id: u64,
+    pub first: i64,
+    pub next: i64,
+}
+
+/// A volume opened for raw reading. Needs admin rights.
+pub struct Volume(Owned);
+
+impl Volume {
+    /// `drive` is like "C:".
+    pub fn open(drive: &str) -> io::Result<Volume> {
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const SHARE_ALL: u32 = 7;
+        const OPEN_EXISTING: u32 = 3;
+        const NO_BUFFERING: u32 = 0x2000_0000;
+        let path = wide(&format!(r"\\.\{drive}"));
+        let h = unsafe {
+            CreateFileW(path.as_ptr(), GENERIC_READ, SHARE_ALL, null(), OPEN_EXISTING, NO_BUFFERING, null_mut())
+        };
+        Ok(Volume(Owned::new(h)?))
+    }
+
+    /// Offset, length and buffer must be multiples of 4096.
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let mut ov = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: offset as u32,
+            offset_high: (offset >> 32) as u32,
+            event: null_mut(),
+        };
+        let mut got = 0u32;
+        check(unsafe { ReadFile(self.0 .0, buf.as_mut_ptr(), buf.len() as u32, &mut got, &mut ov) })?;
+        if got as usize != buf.len() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short volume read"));
+        }
+        Ok(())
+    }
+
+    /// FSCTL_GET_NTFS_VOLUME_DATA
+    pub fn ntfs_data(&self) -> io::Result<[u8; 128]> {
+        let mut out = [0u8; 128];
+        self.0.control(0x0009_0064, &[], &mut out)?;
+        Ok(out)
+    }
+
+    /// FSCTL_GET_NTFS_FILE_RECORD. Gives the record as Windows sees it now, also when it isn't on the disk yet.
+    /// None when the record is not in use. `out` must hold a record and 16 bytes more.
+    pub fn file_record<'a>(&self, number: u64, out: &'a mut [u8]) -> io::Result<Option<&'a mut [u8]>> {
+        const PAST_THE_END: [i32; 2] = [38, 87];
+        let got = match self.0.control(0x0009_0068, &number.to_le_bytes(), out) {
+            Err(e) if e.raw_os_error().is_some_and(|c| PAST_THE_END.contains(&c)) => return Ok(None),
+            r => r?,
+        };
+        // Windows gives the nearest lower record when the asked one is free
+        let have = u64::from_le_bytes(out[..8].try_into().unwrap()) & 0xFFFF_FFFF_FFFF;
+        let len = u32::from_le_bytes(out[8..12].try_into().unwrap()) as usize;
+        if got < 12 || have != number || len + 12 > out.len() {
+            return Ok(None);
+        }
+        Ok(Some(&mut out[12..12 + len]))
+    }
+
+    /// Size, date (Windows file time) and all names of a file with the folders they are in, asked from Windows itself.
+    /// `id` is the record number with its sequence number on top.
+    pub fn links(&self, id: u64) -> io::Result<(u64, u64, Vec<(u32, Vec<u16>)>)> {
+        const READ_ATTRIBUTES: u32 = 0x80;
+        const BACKUP_AND_NO_REPARSE: u32 = 0x0220_0000;
+        const HARD_LINKS: u32 = 46;
+        let ask = FileId { len: 24, kind: 0, id, unused: 0 };
+        let h = unsafe { OpenFileById(self.0 .0, &ask, READ_ATTRIBUTES, 7, null(), BACKUP_AND_NO_REPARSE) };
+        let h = Owned::new(h)?;
+        let mut info = [0u32; 13];
+        check(unsafe { GetFileInformationByHandle(h.0, &mut info) })?;
+        let long = |high: u32, low: u32| (high as u64) << 32 | low as u64;
+
+        // u64 for the alignment; 1024 names of 255 letters fit, which is the most NTFS allows
+        let mut buf = vec![0u64; 80 << 10];
+        let mut status = [0usize; 2];
+        let len = buf.len() as u32 * 8;
+        let code = unsafe { NtQueryInformationFile(h.0, &mut status, buf.as_mut_ptr().cast(), len, HARD_LINKS) };
+        if code < 0 {
+            return Err(io::Error::other(format!("names of a file, {code:#x}")));
+        }
+        let b: &[u8] = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast(), buf.len() * 8) };
+        let n = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let mut names = Vec::new();
+        let mut at = 8;
+        for _ in 0..n(4) {
+            let letters = n(at + 16) as usize;
+            let name = b[at + 20..at + 20 + letters * 2].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
+            names.push((n(at + 8), name.collect()));
+            at += n(at) as usize;
+        }
+        Ok((long(info[8], info[9]), long(info[6], info[5]), names))
+    }
+
+    /// FSCTL_QUERY_USN_JOURNAL
+    pub fn journal(&self) -> io::Result<Journal> {
+        let mut o = [0u8; 80];
+        self.0.control(0x0009_00F4, &[], &mut o)?;
+        let n = |i: usize| u64::from_le_bytes(o[i * 8..i * 8 + 8].try_into().unwrap());
+        Ok(Journal { id: n(0), first: n(1) as i64, next: n(2) as i64 })
+    }
+
+    /// FSCTL_READ_USN_JOURNAL. With `wait` it returns when something has changed, not before.
+    pub fn read_journal(&self, id: u64, from: i64, reasons: u32, wait: bool, out: &mut [u8]) -> io::Result<usize> {
+        let mut q = [0u8; 40];
+        q[0..8].copy_from_slice(&from.to_le_bytes());
+        q[8..12].copy_from_slice(&reasons.to_le_bytes());
+        q[24..32].copy_from_slice(&(wait as u64).to_le_bytes());
+        q[32..40].copy_from_slice(&id.to_le_bytes());
+        self.0.control(0x0009_00BB, &q, out)
+    }
+}
+
+/// A byte buffer on a 4096 boundary, as unbuffered reads ask for.
+pub struct AlignedBuf {
+    raw: Vec<u8>,
+    start: usize,
+    len: usize,
+}
+
+impl AlignedBuf {
+    pub fn new(len: usize) -> AlignedBuf {
+        let raw = vec![0u8; len + 4096];
+        let start = raw.as_ptr().align_offset(4096);
+        AlignedBuf { raw, start, len }
+    }
+    pub fn get(&mut self) -> &mut [u8] {
+        &mut self.raw[self.start..self.start + self.len]
+    }
+}
+
+/// Private bytes now, and the most there ever were.
+pub fn memory() -> (usize, usize) {
+    let mut c = MemoryCounters { cb: std::mem::size_of::<MemoryCounters>() as u32, ..Default::default() };
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    (c.private, c.peak_pagefile)
+}
+
+/// Splits letters from their accents: "é" becomes "e" and a combining mark.
+pub fn decompose(src: &[u16], dst: &mut Vec<u16>) {
+    const MAP_COMPOSITE: u32 = 0x40;
+    dst.clear();
+    if src.is_empty() {
+        return;
+    }
+    dst.resize(src.len() * 4 + 16, 0);
+    let n = unsafe { FoldStringW(MAP_COMPOSITE, src.as_ptr(), src.len() as i32, dst.as_mut_ptr(), dst.len() as i32) };
+    if n > 0 {
+        dst.truncate(n as usize);
+    } else {
+        dst.clear();
+        dst.extend_from_slice(src);
+    }
+}
+
+/// Built-in NTFS drives, like "C:".
+pub fn ntfs_drives() -> Vec<String> {
+    const FIXED: u32 = 3;
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u8)
+        .filter(|i| mask >> i & 1 != 0)
+        .map(|i| format!("{}:", (b'A' + i) as char))
+        .filter(|d| {
+            let root = wide(&format!("{d}\\"));
+            let mut fs = [0u16; 16];
+            unsafe {
+                GetDriveTypeW(root.as_ptr()) == FIXED
+                    && GetVolumeInformationW(
+                        root.as_ptr(),
+                        null_mut(),
+                        0,
+                        null_mut(),
+                        null_mut(),
+                        null_mut(),
+                        fs.as_mut_ptr(),
+                        16,
+                    ) != 0
+                    && fs.starts_with(&[b'N' as u16, b'T' as u16, b'F' as u16, b'S' as u16, 0])
+            }
+        })
+        .collect()
+}
+
+/// The user this process runs as, like "S-1-5-21-...".
+pub fn user_sid() -> io::Result<String> {
+    const TOKEN_QUERY: u32 = 8;
+    const TOKEN_USER: u32 = 1;
+    unsafe {
+        let mut t = null_mut();
+        check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t))?;
+        let t = Owned(t);
+        let mut buf = [0u64; 32];
+        let mut need = 0;
+        check(GetTokenInformation(t.0, TOKEN_USER, buf.as_mut_ptr().cast(), 256, &mut need))?;
+        let mut text = null_mut();
+        check(ConvertSidToStringSidW(buf[0] as *const c_void, &mut text))?;
+        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+        LocalFree(text.cast());
+        Ok(s)
+    }
+}
+
+const PIPE: &str = r"\\.\pipe\FindR.index";
+
+/// One end of the pipe between the service and the app.
+pub struct Pipe(Owned);
+
+impl Pipe {
+    /// Waits for the next client. Only SYSTEM and the user `sid` may connect, and never over the network.
+    pub fn accept(sid: &str, first: bool) -> io::Result<Pipe> {
+        const DUPLEX: u32 = 3;
+        const FIRST_INSTANCE: u32 = 0x0008_0000;
+        const REJECT_REMOTE: u32 = 8;
+        const CONNECTED: i32 = 535;
+        // protected list: SYSTEM everything; the user may read, write and nothing else (no new pipe of this name)
+        let text = wide(&format!("D:P(A;;GA;;;SY)(A;;0x12019b;;;{sid})"));
+        unsafe {
+            let mut sd = null_mut();
+            check(ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(), 1, &mut sd, null_mut()))?;
+            let sa = SecurityAttributes { len: std::mem::size_of::<SecurityAttributes>() as u32, descriptor: sd, inherit: 0 };
+            let open = DUPLEX | if first { FIRST_INSTANCE } else { 0 };
+            let h = CreateNamedPipeW(wide(PIPE).as_ptr(), open, REJECT_REMOTE, 16, 1 << 20, 4096, 0, &sa);
+            let p = Owned::new(h);
+            LocalFree(sd);
+            let p = p?;
+            if ConnectNamedPipe(p.0, null_mut()) == 0 {
+                let e = io::Error::last_os_error();
+                if e.raw_os_error() != Some(CONNECTED) {
+                    return Err(e);
+                }
+            }
+            Ok(Pipe(p))
+        }
+    }
+
+    pub fn connect() -> io::Result<Pipe> {
+        const READ_WRITE: u32 = 0xC000_0000;
+        const OPEN_EXISTING: u32 = 3;
+        // the other end may see who we are, but not act as us
+        const IDENTIFY_ONLY: u32 = 0x0010_0000 | 0x0001_0000;
+        const BUSY: i32 = 231;
+        let name = wide(PIPE);
+        loop {
+            let h = unsafe { CreateFileW(name.as_ptr(), READ_WRITE, 0, null(), OPEN_EXISTING, IDENTIFY_ONLY, null_mut()) };
+            match Owned::new(h) {
+                Ok(p) => return Ok(Pipe(p)),
+                Err(e) if e.raw_os_error() == Some(BUSY) => check(unsafe { WaitNamedPipeW(name.as_ptr(), 2000) })?,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    pub fn write_all(&self, mut b: &[u8]) -> io::Result<()> {
+        while !b.is_empty() {
+            let mut n = 0;
+            let len = b.len().min(1 << 20) as u32;
+            check(unsafe { WriteFile(self.0 .0, b.as_ptr(), len, &mut n, null_mut()) })?;
+            b = &b[n as usize..];
+        }
+        Ok(())
+    }
+
+    pub fn read_exact(&self, mut b: &mut [u8]) -> io::Result<()> {
+        while !b.is_empty() {
+            let mut n = 0;
+            let len = b.len().min(1 << 20) as u32;
+            check(unsafe { ReadFile(self.0 .0, b.as_mut_ptr(), len, &mut n, null_mut()) })?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            b = &mut b[n as usize..];
+        }
+        Ok(())
+    }
+}

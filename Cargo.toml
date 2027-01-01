@@ -1,0 +1,28 @@
+[package]
+name = "findr"
+version = "0.1.0"
+edition = "2021"
+description = "File indexer for Windows ARM. Light, fast and Rust(y)"
+repository = "https://github.com/t0ma5/FindR"
+publish = false
+build = "build.rs"
+default-run = "findr"
+
+[lib]
+name = "findr_core"
+
+# No dependencies: every Windows call is declared in src/sys.rs and src/ui/ffi.rs.
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# For trying things out: builds faster, runs almost as fast.
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

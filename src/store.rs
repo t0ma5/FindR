@@ -1,0 +1,351 @@
+//! All drives together: searching, sorting, and keeping the order right while files change.
+
+use crate::index::{Bits, Index};
+use crate::pool::Pool;
+use crate::search::{search, Query};
+use crate::wire::State;
+use std::cmp::Ordering;
+use std::sync::Mutex;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Sort {
+    Name,
+    Path,
+    Size,
+    Date,
+}
+
+/// One slot of one drive in four bytes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Id(pub u32);
+
+const SLOT: u32 = 28;
+pub const MOST_DRIVES: usize = 16;
+
+impl Id {
+    fn new(drive: usize, slot: usize) -> Id {
+        Id((drive as u32) << SLOT | slot as u32)
+    }
+    pub fn drive(self) -> usize {
+        (self.0 >> SLOT) as usize
+    }
+    pub fn slot(self) -> usize {
+        (self.0 & ((1 << SLOT) - 1)) as usize
+    }
+}
+
+pub struct Store {
+    pub drives: Vec<Index>,
+    pool: Pool,
+    sort: Sort,
+    /// Everything in ascending order. Dead slots may stay in it: a search never finds them.
+    order: Vec<Id>,
+    ready: bool,
+    touched: Vec<Id>,
+}
+
+fn by_name(a: &[u8], b: &[u8]) -> Ordering {
+    a.iter().map(u8::to_ascii_lowercase).cmp(b.iter().map(u8::to_ascii_lowercase))
+}
+
+fn first_letters(name: &[u8]) -> u64 {
+    let mut k = [0u8; 8];
+    for (k, b) in k.iter_mut().zip(name) {
+        *k = b.to_ascii_lowercase();
+    }
+    u64::from_be_bytes(k)
+}
+
+/// Sorts on all threads: pieces first, then merged two by two.
+fn sort_all<T: Copy + Send + Sync>(pool: &mut Pool, v: &mut Vec<T>, cmp: &(dyn Fn(&T, &T) -> Ordering + Sync)) {
+    let size = (v.len() / 8 + 1).max(4096);
+    {
+        let parts: Vec<Mutex<&mut [T]>> = v.chunks_mut(size).map(Mutex::new).collect();
+        pool.run(parts.len(), &|i| parts[i].lock().unwrap().sort_unstable_by(cmp));
+    }
+    let mut runs: Vec<Vec<T>> = v.chunks(size).map(<[T]>::to_vec).collect();
+    if runs.len() < 2 {
+        return;
+    }
+    v.clear();
+    while runs.len() > 1 {
+        let pairs: Vec<Mutex<(Vec<T>, Vec<T>)>> = {
+            let mut it = std::mem::take(&mut runs).into_iter();
+            std::iter::from_fn(|| it.next().map(|a| Mutex::new((a, it.next().unwrap_or_default())))).collect()
+        };
+        pool.run(pairs.len(), &|i| {
+            let mut p = pairs[i].lock().unwrap();
+            if !p.1.is_empty() {
+                p.0 = merge(&p.0, &p.1, cmp);
+                p.1 = Vec::new();
+            }
+        });
+        runs = pairs.into_iter().map(|p| p.into_inner().unwrap().0).collect();
+    }
+    *v = runs.pop().unwrap_or_default();
+}
+
+fn merge<T: Copy>(a: &[T], b: &[T], cmp: &(dyn Fn(&T, &T) -> Ordering + Sync)) -> Vec<T> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut k) = (0, 0);
+    while i < a.len() && k < b.len() {
+        if cmp(&b[k], &a[i]) == Ordering::Less {
+            out.push(b[k]);
+            k += 1;
+        } else {
+            out.push(a[i]);
+            i += 1;
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[k..]);
+    out
+}
+
+/// Compares two items in full.
+fn compare(drives: &[Index], sort: Sort, a: Id, b: Id) -> Ordering {
+    let (x, y) = (&drives[a.drive()], &drives[b.drive()]);
+    let (i, k) = (a.slot(), b.slot());
+    let name = || by_name(x.search_name(i), y.search_name(k));
+    let first = match sort {
+        Sort::Name => name(),
+        Sort::Size => x.size(i).cmp(&y.size(k)).then_with(name),
+        Sort::Date => x.mtime[i].cmp(&y.mtime[k]).then_with(name),
+        // (the drive itself is its own parent)
+        Sort::Path if a.drive() == b.drive() && x.parent[i] == y.parent[k] && x.above(i) == y.above(k) => name(),
+        Sort::Path if a.drive() != b.drive() => a.drive().cmp(&b.drive()),
+        Sort::Path => by_name(&x.folder(i), &y.folder(k)).then_with(name),
+    };
+    first.then(a.0.cmp(&b.0))
+}
+
+impl Store {
+    pub fn new() -> Store {
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+        Store {
+            drives: Vec::new(),
+            pool: Pool::new(threads),
+            sort: Sort::Date,
+            order: Vec::new(),
+            ready: false,
+            touched: Vec::new(),
+        }
+    }
+
+    /// Takes a freshly read drive, in place of the old one with the same letter.
+    /// Ids from before mean nothing afterwards.
+    pub fn put(&mut self, x: Index) {
+        self.ready = false;
+        self.touched = Vec::new();
+        match self.drives.iter().position(|d| d.drive == x.drive) {
+            Some(d) => self.drives[d] = x,
+            None if self.drives.len() < MOST_DRIVES => {
+                // in the order of their letters, as the order by path needs it
+                let at = self.drives.partition_point(|d| d.drive < x.drive);
+                self.drives.insert(at, x);
+            }
+            None => {}
+        }
+    }
+
+    pub fn apply(&mut self, drive: &str, states: &[State]) {
+        let Some(d) = self.drives.iter().position(|x| x.drive == drive) else { return };
+        let mut slots = Vec::new();
+        for s in states {
+            self.drives[d].apply(s, &mut slots);
+        }
+        if self.ready {
+            self.touched.extend(slots.into_iter().map(|s| Id::new(d, s as usize)));
+            if self.touched.len() > 100_000 {
+                self.ready = false; // sorting everything again is cheaper now
+            }
+        }
+        if !self.ready {
+            self.touched = Vec::new();
+        }
+    }
+
+    /// Clears away dead slots where it pays off. True when ids have changed.
+    pub fn tidy(&mut self) -> bool {
+        let mut any = false;
+        for d in &mut self.drives {
+            if d.wants_compact() {
+                d.compact();
+                any = true;
+            }
+        }
+        if any {
+            self.ready = false;
+            self.touched = Vec::new();
+        }
+        any
+    }
+
+    fn arrange(&mut self, sort: Sort) {
+        let mut folders_changed = false;
+        for d in &mut self.drives {
+            folders_changed |= d.refresh();
+        }
+        // a folder that moved takes all it holds to another place in the order by path
+        if sort != self.sort || sort == Sort::Path && folders_changed {
+            self.ready = false;
+            self.touched = Vec::new();
+        }
+        self.sort = sort;
+        let drives = &self.drives;
+        if self.ready {
+            if self.touched.is_empty() {
+                return;
+            }
+            let mut moved: Vec<Bits> = drives.iter().map(|d| Bits::new(d.len())).collect();
+            let mut some = Vec::new();
+            for id in std::mem::take(&mut self.touched) {
+                if !moved[id.drive()].has(id.slot()) {
+                    moved[id.drive()].add(id.slot());
+                    if !drives[id.drive()].is_dead(id.slot()) {
+                        some.push(id);
+                    }
+                }
+            }
+            some.sort_unstable_by(|a, b| compare(drives, sort, *a, *b));
+            self.order.retain(|id| !moved[id.drive()].has(id.slot()) && !drives[id.drive()].is_dead(id.slot()));
+            // few into many: find each place, then shift once from the back
+            let places: Vec<usize> = some
+                .iter()
+                .map(|n| self.order.partition_point(|o| compare(drives, sort, *o, *n) == Ordering::Less))
+                .collect();
+            let old = self.order.len();
+            self.order.reserve_exact(some.len());
+            self.order.resize(old + some.len(), Id(0));
+            let mut end = old;
+            for (k, (&id, &at)) in some.iter().zip(&places).enumerate().rev() {
+                self.order.copy_within(at..end, at + k + 1);
+                self.order[at + k] = id;
+                end = at;
+            }
+            return;
+        }
+
+        self.order = Vec::new();
+        let total = drives.iter().map(Index::len).sum();
+        let mut keyed: Vec<(u64, Id)> = Vec::with_capacity(total);
+        for (d, x) in drives.iter().enumerate() {
+            let live = (0..x.len()).filter(|&i| !x.is_dead(i));
+            match sort {
+                Sort::Date => keyed.extend(live.map(|i| (x.mtime[i] as u64, Id::new(d, i)))),
+                Sort::Size => keyed.extend(live.map(|i| (x.size(i), Id::new(d, i)))),
+                Sort::Name => keyed.extend(live.map(|i| (first_letters(x.search_name(i)), Id::new(d, i)))),
+                Sort::Path => {
+                    // folders get a number by their path, and files sort by the number of their folder
+                    let mut paths: Vec<(Vec<u8>, u32)> = x
+                        .dir_order
+                        .iter()
+                        .map(|&s| (x.path(s as usize).to_ascii_lowercase(), x.rec[s as usize]))
+                        .collect();
+                    paths.sort_unstable();
+                    let mut rank = vec![0u32; x.by_rec.len()];
+                    for (k, (_, rec)) in paths.iter().enumerate() {
+                        rank[*rec as usize] = k as u32 + 1;
+                    }
+                    drop(paths);
+                    keyed.extend(live.map(|i| {
+                        let up = rank.get(x.parent[i] as usize).copied().unwrap_or(0);
+                        // the drive itself has no folder and comes first
+                        let up = if x.above(i).is_none() { 0 } else { up };
+                        ((d as u64) << 60 | (up as u64) << 32 | first_letters(x.search_name(i)) >> 32, Id::new(d, i))
+                    }));
+                }
+            }
+        }
+        sort_all(&mut self.pool, &mut keyed, &|a, b| {
+            a.0.cmp(&b.0).then_with(|| {
+                let (x, y) = (&drives[a.1.drive()], &drives[b.1.drive()]);
+                by_name(x.search_name(a.1.slot()), y.search_name(b.1.slot())).then(a.1 .0.cmp(&b.1 .0))
+            })
+        });
+        self.order = keyed.iter().map(|k| k.1).collect();
+        self.ready = true;
+    }
+
+    /// Everything that matches, in ascending order.
+    pub fn find(&mut self, q: &Query, sort: Sort) -> Vec<Id> {
+        if q.is_empty() {
+            return Vec::new();
+        }
+        self.arrange(sort);
+        let pool = &mut self.pool;
+        let sets: Vec<Bits> = self.drives.iter().map(|x| search(x, pool, q).unwrap_or_default()).collect();
+        let mut out = Vec::with_capacity(sets.iter().map(Bits::count).sum());
+        out.extend(self.order.iter().copied().filter(|id| sets[id.drive()].has(id.slot())));
+        out
+    }
+
+    pub fn path(&self, id: Id) -> Vec<u8> {
+        self.drives[id.drive()].path(id.slot())
+    }
+
+    pub fn len(&self) -> usize {
+        self.drives.iter().map(|d| d.visible.count()).sum()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.drives.is_empty()
+    }
+    pub fn bytes(&self) -> usize {
+        self.drives.iter().map(Index::bytes).sum::<usize>() + self.order.capacity() * 4
+    }
+}
+
+impl Default for Store {
+    fn default() -> Store {
+        Store::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::fake;
+
+    #[test]
+    fn order_stays_right_while_files_change() {
+        let mut s = Store::new();
+        s.put(Index::build(fake::random(20_000, 3), "C:", &[]));
+        s.put(Index::build(fake::random(9_000, 4), "D:", &[]));
+        let mut r = fake::Rng(7);
+        let q = Query::parse("*");
+        for round in 0..12 {
+            let sort = [Sort::Date, Sort::Name, Sort::Size, Sort::Path][round % 4];
+            for _ in 0..3 {
+                let got = s.find(&q, sort);
+                assert_eq!(got.len(), s.len());
+                for w in got.windows(2) {
+                    let o = compare(&s.drives, sort, w[0], w[1]);
+                    // two folders with the same path in other letters may come in any order
+                    assert!(o == Ordering::Less || sort == Sort::Path && same_folder(&s, w), "{sort:?} {} | {}", String::from_utf8_lossy(&s.path(w[0])), String::from_utf8_lossy(&s.path(w[1])));
+                }
+                let states: Vec<State> = (0..300)
+                    .map(|k| State {
+                        rec: 24 + r.below(9000) as u32,
+                        dir: false,
+                        size: r.next() >> 30,
+                        mtime: r.next() as u32,
+                        names: if k % 3 == 0 { vec![] } else { vec![(5, fake::name(&mut r, false).into_bytes())] },
+                    })
+                    .collect();
+                s.apply("D:", &states);
+            }
+        }
+    }
+
+    fn same_folder(s: &Store, w: &[Id]) -> bool {
+        let f = |id: Id| s.drives[id.drive()].folder(id.slot()).to_ascii_lowercase();
+        f(w[0]) == f(w[1])
+    }
+
+    #[test]
+    fn nothing_typed_finds_nothing() {
+        let mut s = Store::new();
+        s.put(Index::build(fake::random(100, 3), "C:", &[]));
+        assert!(s.find(&Query::parse(" "), Sort::Date).is_empty());
+    }
+}
