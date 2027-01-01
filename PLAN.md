@@ -291,6 +291,10 @@ program and run with full rights. Setup is the one for daily use.
 6. **Opened files first.** *Built, before 0.1.0.* Files opened before come first when a search finds them again: at most three,
    marked "Opened", the rest stays in order. A click on a column gives the plain order until the window opens again. Only
    the last 100 paths are kept, no search words, encrypted with the Windows account, because they can lie on an encrypted drive.
+7. **Before 0.1.0, too.** *Built.* Folders left out by name. Sizes of folders, added up in about 5 ms for 600,000 names; a
+   file with several names counts once. "Open with" and "Properties". Dragging files out, as a copy or link only, so that
+   a slip of the mouse never moves a file. Left out on purpose: the full right-click menu of Windows, because it loads the
+   code of other programs into FindR, and a saved index of document text.
 
 ## Tools
 

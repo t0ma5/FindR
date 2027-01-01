@@ -10,6 +10,8 @@ FindR finds files and folders by name on Windows. Press a keyboard shortcut, typ
 - **Small.** One program file of 1.5 MB. It uses about 90 MB of memory for 1.2 million names, and less when you leave out folders.
 - **Forgiving.** `cafe` finds `Cafés`, and `cute cat` finds `cute-cat.jpg` and `cat_cute.png`.
 - **Always up to date.** New, renamed and deleted files show up at once.
+- **Shows what fills your drive.** Folders have a size, too: type `folder:` and click on "Size".
+- **Remembers.** Files you opened before come first.
 - **Looks inside files** when you ask for it: text in documents, names in archives, artists of songs, cameras of photos.
 - **Private.** Nothing is sent over the internet.
 
@@ -31,6 +33,7 @@ To update, start the newer file: it offers to take the place of the old one. To 
 1. Press Ctrl+Space and type a part of the name.
 2. Move with the arrow keys and press Enter to open the file. The window closes by itself.
 3. Narrow it down with the menus **Kind**, **Date**, **Size** and **Match**. They write [search words](#search-words) into the field, so you can see and change them.
+4. Right-click a file for more: open it with another program, rename it, delete it, see its properties. Or drag it into an e-mail, a folder or another program. Dragging copies, it never moves.
 
 ### Keys
 
@@ -43,6 +46,7 @@ To update, start the newer file: it offers to take the place of the old one. To 
 | Tab | Go to the next field or the list. In the list, Shift and Ctrl select several |
 | Enter | Open |
 | Ctrl+Enter | Show in folder |
+| Alt+Enter | Properties |
 | Ctrl+Shift+C | Copy the full path |
 | Ctrl+C in the list | Copy the files |
 | F2 | Rename. Enter keeps the new name, Esc the old one |
@@ -72,6 +76,8 @@ Nobody has to remember these. The menus Kind, Date, Size and Match, below the se
 | `kind:picture` | Also `document`, `music`, `video`, `archive` and `program` |
 | `case:Anna` | Capital letters count. `case:` alone counts for all words |
 | `accents:café` | Accents count. `accents:` alone counts for all words |
+
+`size:` is for files only. The size of a folder is that of all files FindR knows in it, without what is left out.
 
 A plain word also matches the folders above a file. Capital letters and accents make no difference: `cafe` finds `Cafés`.
 
@@ -112,7 +118,7 @@ Open the menu (the three dots) and choose "Settings". The lists there are empty 
 - **Show opened files first.** On at first. Up to 3 files you opened with FindR before come first when they fit the search, marked "Opened". Click on a column for the plain order.
 - **Forget opened files.** Clears that list. FindR remembers the last 100.
 - **Start with Windows.** Without a window, so that the shortcut works at once.
-- **Left out.** Folders that are not found, with everything in them. This saves memory, too.
+- **Left out.** Folders that are not found, with everything in them. This saves memory, too. Type a name to leave out all folders with it, for example `node_modules`, wherever they are.
 - **More places.** Folders or whole drives on USB, network and encrypted drives. FindR reads them once and then watches them for changes. When a drive goes away, its names are dropped, and when it comes back, it is read again. Some drives don't tell when files change: for those, "Read them again every night" reads all added folders again at 3:00. This switch shows up once a folder is added.
 - **File lists.** FindR's own `.findr` lists, and `.efu` lists from Everything, for drives that are not connected. What they hold is marked "Offline" and can't be renamed or deleted. FindR reads a list again when its file changes.
 - **Open settings file.** All of this is in one small text file, which can also be changed by hand. Changes made there count when this page is opened again.
@@ -129,6 +135,7 @@ What you remove from a list can be brought back with Undo for 5 seconds.
 | `close = no` | Keeps the window open after a file was opened |
 | `remember = no` | Doesn't remember opened files and doesn't show them first |
 | `exclude = C:\Windows` | Leaves out a folder. One line for each folder |
+| `exclude = node_modules` | Leaves out all folders with this name |
 | `folder = E:\Photos` | Adds a folder or drive. One line for each |
 | `list = C:\Lists\old disk.findr` | Adds a file list. One line for each |
 | `daily = yes` | Reads the added folders again every night at 3:00 |
