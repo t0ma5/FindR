@@ -718,6 +718,49 @@ fn by_name(x: &Index, pool: &mut Pool, word: &[u8], keep: &(dyn Fn(usize) -> boo
     set
 }
 
+/// What passes `keep`, which is asked only where the name ends like one of `wants`. Each has a dot and some letters.
+fn by_ending(x: &Index, pool: &mut Pool, wants: &[Vec<u8>], keep: &(dyn Fn(usize) -> bool + Sync)) -> Bits {
+    const MOST: usize = 8;
+    if wants.iter().any(|w: &Vec<u8>| w.len() > MOST || !w.is_ascii()) {
+        return by_test(x, pool, keep);
+    }
+    // The last eight letters of a name are looked at as one number. This bit makes small letters of capitals. It
+    // also changes a few other signs, but then `keep` says no.
+    const SMALL: u64 = 0x2020_2020_2020_2020;
+    // for each length the endings as numbers, and by how much the letters before them are shifted out
+    let mut by_length: Vec<(u32, Vec<u64>)> = Vec::new();
+    for w in wants {
+        let mut b = [0u8; MOST];
+        b[MOST - w.len()..].copy_from_slice(w);
+        let shift = 8 * (MOST - w.len()) as u32;
+        let n = (u64::from_le_bytes(b) | SMALL) >> shift;
+        match by_length.iter_mut().find(|l| l.0 == shift) {
+            Some(l) => l.1.push(n),
+            None => by_length.push((shift, vec![n])),
+        }
+    }
+    let fits = |name_end: usize| {
+        let Some(b) = name_end.checked_sub(MOST).and_then(|from| x.names.text.get(from..name_end)) else { return true };
+        let last = u64::from_le_bytes(b.try_into().unwrap()) | SMALL;
+        by_length.iter().any(|(shift, all)| all.iter().fold(false, |yes, n| yes | (last >> shift == *n)))
+    };
+    let mut set = Bits::new(x.len());
+    let out = Shared(set.0.as_mut_ptr());
+    let (out, fits) = (&out, &fits);
+    pool.run(x.len().div_ceil(PART), &|p: usize| {
+        let (from, to) = (p * PART, ((p + 1) * PART).min(x.len()));
+        for (k, end) in x.names.off[from + 1..=to].iter().enumerate() {
+            if fits(*end as usize - 1) && keep(from + k) {
+                // SAFETY: parts start at multiples of 64, so each word belongs to one thread
+                unsafe { out.or(from + k, true) };
+            }
+        }
+    });
+    // names with other letters can end differently from how they are searched, like ".jpég"
+    x.plain_slot.iter().map(|i: &u32| *i as usize).filter(|i: &usize| keep(*i)).for_each(|i: usize| set.add(i));
+    set
+}
+
 /// Adds everything below the folders that are in the set.
 fn with_contents(x: &Index, pool: &mut Pool, set: &mut Bits) {
     // by record number, because that is how slots name their folder
@@ -769,28 +812,24 @@ fn find(x: &Index, pool: &mut Pool, a: &Atom, own: Option<&mut Bits>, deep: bool
             s
         }
         Pattern::Glob(pat, part) => {
-            let s = by_name(x, pool, part, &|i| glob(pat, x.search_name(i)));
+            // "*word*" asks no more than that the word is in the name, and that is what `by_name` looks for
+            let inner = pat.strip_prefix(b"*").and_then(|p| p.strip_suffix(b"*"));
+            let s = if inner == Some(&part[..]) {
+                by_name(x, pool, part, all)
+            } else {
+                by_name(x, pool, part, &|i| glob(pat, x.search_name(i)))
+            };
             if !a.not {
                 note(&s);
             }
             s
         }
-        // many endings, as "kind:picture" has: one pass over the names that tries each, not a pass for each
-        Pattern::Ext(list) if list.len() > 1 => {
+        Pattern::Ext(list) => {
             let wants: Vec<Vec<u8>> = list.iter().map(|e: &Vec<u8>| [b".", &e[..]].concat()).collect();
-            by_test(x, pool, &|i: usize| {
+            by_ending(x, pool, &wants, &|i: usize| {
                 let name = x.search_name(i);
                 !x.is_dir(i) && wants.iter().any(|w: &Vec<u8>| ends(name, w))
             })
-        }
-        Pattern::Ext(list) => {
-            let mut s = Bits::new(x.len());
-            for e in list {
-                let want = [b".", &e[..]].concat();
-                let one = by_name(x, pool, &want, &|i| !x.is_dir(i) && ends(x.search_name(i), &want));
-                s.0.iter_mut().zip(&one.0).for_each(|(a, b)| *a |= b);
-            }
-            s
         }
         Pattern::Path(parts) => {
             let (last, above) = parts.split_last().unwrap();
@@ -983,7 +1022,8 @@ mod tests {
                 "case:accents:\"Cute Cat\"", "size:>1kb", "!size:<1gb", "dm:<2020", "cute near:3 cat", "cat near:1 photo",
                 "lib cat", "lib *.pdf", "lib ext:jpg", "lib|ext:jpg cat", "cat|!lib", "c: cat", "!lib cat", "lib\\ cat",
                 "report\\img lib", "lib cute near:3 cat", "case:lib cat", "lib *", "lib|cat photo|ext:pdf",
-                "ext:jpg", "ext:txt;json;rs;Pdf", "kind:picture", "!kind:document", "kind:music report",
+                "ext:jpg", "ext:txt;json;rs;Pdf", "ext:x", "ext:longerthaneight;jpg", "ext:jpég;jpg", "*cat*", "*e", "**a**", "*?*",
+                "*CAFÉ*", "*", "**", "!*cat*", "kind:picture", "!kind:document", "kind:music report",
             ] {
                 for anywhere in [false, true] {
                     let q = Query { anywhere, ..Query::parse(text) };
@@ -1045,6 +1085,21 @@ mod tests {
         assert!(yes("case: Cat near:1 Dog", "Cat Dog") && !yes("case: Cat near:1 Dog", "Cat x Dog"));
         assert!(!yes("case: Cat near:1 Dog", "cat Dog") && yes("case: size:5mb ext:JPG", "x.jpg"));
         assert!(yes("kind:pictures", "x.JPG") && !yes("kind:music", "x.jpg"));
+    }
+
+    /// Short names, capitals, letters outside ASCII, and signs that look like a dot or a letter with one bit more.
+    #[test]
+    fn endings() {
+        let names = [".a", "a.JPG", "x.jpg", "jpg", "b.Jp\u{e9}G", "Caf\u{e9}.jpg", "c\u{e}jpg", "d.jpg.txt", "long name here.jpeg", "e.jpg "];
+        let items: Vec<_> = names.iter().enumerate().map(|(k, n)| (30 + k as u32, 5, n.to_string(), false)).collect();
+        let x = Index::build(fake::volume(&items), "C:", &[]);
+        let mut pool = Pool::new(2);
+        for text in ["ext:jpg", "ext:jpeg", "ext:a", "ext:jpg;jpeg;a;txt"] {
+            let q = Query::parse(text);
+            let set = search(&x, &mut pool, &q).unwrap();
+            (0..x.len()).for_each(|i: usize| assert_eq!(set.has(i), slow(&x, &q, i), "{text} on {i}"));
+            assert!(set.count() > 0, "{text}");
+        }
     }
 
     #[test]

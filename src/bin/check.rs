@@ -70,7 +70,7 @@ fn read() {
         println!("first time in order of {sort:?}: {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
     }
     s.find(&Query::parse("a"), Sort::Date);
-    for text in ["a", "e", "re", "report", "c:", "config json", "cafe", "\"read me\"", "*.pdf", "*e*", "ext:jpg;png",
+    for text in ["a", "e", "re", "report", "c:", "config json", "cafe", "\"read me\"", "*.pdf", "*e*", "ext:jpg;png", "kind:picture",
         "windows system", "!e txt", "users\\d", "zzzqqqxxx", "a b c d e", "read me", "read near:3 me", "config near:3 json", "e near:3 a"]
     {
         let q = Query::parse(text);

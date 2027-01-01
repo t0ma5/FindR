@@ -38,8 +38,8 @@ Time for a search. Both find the same, give or take one file that changed meanwh
 | `a` | 825,166 | 4.2 ms | **4.0 ms** | **4.3 ms** | 12 ms |
 | `zzzqqqxxx` | 0 | **1.0 ms** | 4.5 ms | **1.1 ms** | 11 ms |
 | `*.pdf` | 723 | **1.2 ms** | 1.6 ms | **1.1 ms** | 3.7 ms |
-| `ext:jpg;png` | 53,920 | 4.0 ms | **1.6 ms** | **4.0 ms** | 4.1 ms |
-| `*e*` | 930,550 | 12 ms | **3.5 ms** | 13 ms | **11 ms** |
+| `ext:jpg;png` | 53,920 | **1.3 ms** | 1.6 ms | **1.3 ms** | 4.1 ms |
+| `*e*` | 930,550 | 4.4 ms | **3.5 ms** | **5.4 ms** | 11 ms |
 
 FindR sorts by date at first, Everything by name. With several words the two differ: in FindR all but one may be in the names of folders, in Everything all must be in the name itself, unless you ask for more with `path:`.
 
