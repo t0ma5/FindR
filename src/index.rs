@@ -116,6 +116,11 @@ pub struct Index {
     /// Records of the folders in `dir_order`.
     reached: Bits,
     stale: bool,
+    /// Since then only these folder slots came and only these folder records went, unless `whole` says that more
+    /// happened to the folders: then the folder order is made anew from everything.
+    new_dirs: Vec<u32>,
+    gone_dirs: Vec<u32>,
+    whole: bool,
     /// Records of folders the user doesn't want, and the folders in them.
     excluded: Bits,
     /// The ones among them that the user named.
@@ -227,6 +232,9 @@ impl Index {
             dir_order: Vec::new(),
             reached: Bits::default(),
             stale: true,
+            new_dirs: Vec::new(),
+            gone_dirs: Vec::new(),
+            whole: true,
             excluded: Bits::default(),
             named: Vec::new(),
             paths: Vec::new(),
@@ -353,6 +361,9 @@ impl Index {
         if dir {
             self.dirs.add(slot as usize);
             self.stale = true;
+            if !self.whole {
+                self.new_dirs.push(slot);
+            }
         } else if self.reached.has(parent as usize) {
             self.visible.add(slot as usize);
         }
@@ -475,6 +486,12 @@ impl Index {
         if !old.is_empty() {
             self.stale |= self.dirs.has(old.start);
             self.moved |= self.dirs.has(old.start) && !keep.is_empty();
+            if self.dirs.has(old.start) && keep.is_empty() {
+                self.gone_dirs.push(rec);
+            } else {
+                // a folder with another name or place takes along all that is in it
+                self.whole |= self.dirs.has(old.start);
+            }
             self.by_rec[rec as usize] = NONE;
             for i in old {
                 self.dead.add(i);
@@ -586,6 +603,14 @@ impl Index {
             self.seen = self.len();
             return false;
         }
+        let few = !self.whole && self.refresh_few();
+        self.whole = false;
+        self.new_dirs.clear();
+        self.gone_dirs.clear();
+        if few {
+            self.seen = self.len();
+            return true;
+        }
         const UNKNOWN: u16 = u16::MAX;
         const LOST: u16 = u16::MAX - 1;
         let records = self.by_rec.len();
@@ -657,6 +682,55 @@ impl Index {
         self.visible = visible;
         // folders came, went or moved, and with them what is in reach: the sizes are added up anew
         self.sums_old = true;
+        true
+    }
+
+    /// The short way for `refresh`, when folders only came, or went with nothing left in them: these alone are put
+    /// into the folder order or taken out of it. False when it is not that simple; what was done here until then
+    /// doesn't count, because the long way makes all of it anew.
+    fn refresh_few(&mut self) -> bool {
+        let mut changed = Bits::default();
+        self.gone_dirs.iter().for_each(|&r: &u32| changed.add(r as usize));
+        for &s in self.new_dirs.iter().filter(|&&s: &&u32| !self.dead.has(s as usize)) {
+            changed.add(self.rec[s as usize] as usize);
+        }
+        // Something that was here before lies in one of them: a folder went and left it behind, or came after it. Then
+        // it goes out of reach or comes into it, with all that is below.
+        if (0..self.seen).any(|i: usize| changed.has(self.parent[i] as usize) && !self.dead.has(i)) {
+            return false;
+        }
+        for k in 0..self.gone_dirs.len() {
+            self.reached.remove(self.gone_dirs[k] as usize);
+        }
+        if !self.gone_dirs.is_empty() {
+            let dead = &self.dead;
+            self.dir_order.retain(|&s: &u32| !dead.has(s as usize));
+        }
+        for k in 0..self.new_dirs.len() {
+            let s = self.new_dirs[k] as usize;
+            if self.dead.has(s) {
+                continue;
+            }
+            // the folder it is in is not known, or comes later in the list
+            if !self.reached.has(self.parent[s] as usize) {
+                return false;
+            }
+            self.reached.add(self.rec[s] as usize);
+            push(&mut self.dir_order, s as u32);
+        }
+        // what came since the last time may lie in one of the new folders
+        for i in self.seen..self.len() {
+            let now = self.reached.has(self.parent[i] as usize) && !self.dead.has(i);
+            if now != self.visible.has(i) {
+                if now {
+                    self.visible.add(i);
+                } else {
+                    self.visible.remove(i);
+                }
+                // a file whose folder was not in reach when it came is not in the sizes of the folders above
+                self.sums_old |= !self.dirs.has(i);
+            }
+        }
         true
     }
 
@@ -1357,7 +1431,8 @@ mod tests {
                 like_fresh(&x, &fresh(&truth), &before, &[], &format!("after compact, round {round}"));
             }
         }
-        assert!(anew > 0);
+        // a calm round mostly needs no adding up; not so when a file came into a folder of the same round
+        assert!(anew > 20 && anew < 36, "{anew}");
     }
 
     #[test]
