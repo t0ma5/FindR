@@ -124,6 +124,8 @@ pub struct Index {
     skip: Vec<String>,
     /// The sizes of folders don't fit the files in them any more.
     sums_old: bool,
+    /// Sizes that a file list gives for its folders, by record. A list need not hold all the files of a folder.
+    given: std::collections::HashMap<u32, u64>,
     /// A folder came out of an excluded one: what is in it is not known.
     pub read_again: bool,
 }
@@ -180,7 +182,9 @@ pub fn to_utf16(name: &[u8]) -> Vec<u16> {
 
 /// An entry of the left out folders that stands for each folder with this name, and not for one path.
 pub fn is_name(entry: &str) -> bool {
-    !entry.contains(['\\', '/', ':'])
+    // written by hand it may end like a path does
+    let entry = entry.trim_end_matches('\\');
+    !entry.is_empty() && !entry.contains(['\\', '/', ':'])
 }
 
 /// `small`: in small letters.
@@ -217,6 +221,7 @@ impl Index {
             named: Vec::new(),
             skip: Vec::new(),
             sums_old: true,
+            given: Default::default(),
             read_again: false,
         }
     }
@@ -236,7 +241,7 @@ impl Index {
             .filter_map(|p| p.trim_end_matches('\\').split_once('\\'))
             .filter(|(d, _)| d.eq_ignore_ascii_case(drive))
             .collect();
-        let skip: Vec<String> = exclude.iter().filter(|p| is_name(p)).map(|p| p.to_lowercase()).collect();
+        let skip: Vec<String> = exclude.iter().filter(|p| is_name(p)).map(|p| p.trim_end_matches('\\').to_lowercase()).collect();
         if !here.is_empty() || !skip.is_empty() {
             let mut up = vec![NONE; records];
             let mut dirs = Vec::new();
@@ -381,6 +386,10 @@ impl Index {
             return;
         }
 
+        // nothing of it was here, and nothing comes: a file in a folder that is left out
+        if old.is_empty() && keep.is_empty() {
+            return;
+        }
         let same = old.len() == keep.len()
             && !old.is_empty()
             && self.dirs.has(old.start) == s.dir
@@ -576,7 +585,9 @@ impl Index {
         for k in (0..self.dir_order.len()).rev() {
             let slot = self.dir_order[k];
             let rec = self.rec[slot as usize];
-            let sum = sums[rec as usize];
+            // The larger one counts, and goes on to the folders above in place of the other: so they are never smaller
+            // than what they hold, and nothing is counted twice.
+            let sum = sums[rec as usize].max(self.given.get(&rec).copied().unwrap_or(0));
             if rec != ROOT {
                 add(&mut sums, self.parent[slot as usize], sum);
             }
@@ -585,6 +596,12 @@ impl Index {
                 touched.push(slot);
             }
         }
+    }
+
+    /// Takes the sizes that a file list gives for its folders. Each one stands unless the files add up to more.
+    pub fn give_sizes(&mut self, given: std::collections::HashMap<u32, u64>) {
+        self.given = given;
+        self.add_up(&mut Vec::new());
     }
 
     /// Worth it when a good part of the slots is dead.
@@ -606,6 +623,7 @@ impl Index {
         x.named = std::mem::take(&mut self.named);
         x.skip = std::mem::take(&mut self.skip);
         x.sums_old = self.sums_old;
+        x.given = std::mem::take(&mut self.given);
         x.read_again = self.read_again;
         x.source = std::mem::take(&mut self.source);
         x.offline = self.offline;
@@ -851,7 +869,8 @@ mod tests {
             it(35, 5, "node_modules", true),
             it(36, 35, "b.js", false),
         ]);
-        let mut x = Index::build(raw, "C:", &["node_modules".into()]);
+        assert!(is_name("a b") && is_name("a\\") && !is_name("C:\\a") && !is_name("C:\\") && !is_name("\\") && !is_name("a/b"));
+        let mut x = Index::build(raw, "C:", &["node_modules\\".into()]);
         let want = ["C:", "C:\\app", "C:\\app\\node_modules"];
         assert_eq!(paths(&x), want);
         let mut t = Vec::new();
@@ -914,6 +933,56 @@ mod tests {
         x.refresh();
         x.add_up(&mut t);
         assert_eq!(sizes(&x), [30, 30, 30, 30, 30, 0]);
+    }
+
+    /// Files with up to four names come, go and change folders: each counts once in every folder above it.
+    #[test]
+    fn several_names_add_up_once() {
+        use std::collections::BTreeSet;
+        let mut r = fake::Rng(3);
+        let up = |d: u32, r: &mut fake::Rng| if d < 27 { ROOT } else { 24 + r.below(d as usize - 24) as u32 };
+        let folders: Vec<_> = (24..64u32).map(|d: u32| it(d, up(d, &mut r), &format!("d{d}"), true)).collect();
+        let mut x = Index::build(fake::volume(&folders), "C:", &[]);
+        let mut truth: BTreeMap<u32, Vec<(u32, String)>> = BTreeMap::new();
+        let mut t = Vec::new();
+        let sizes = |x: &Index| {
+            let dirs = (0..x.len()).filter(|&i: &usize| x.visible.has(i) && x.is_dir(i));
+            let mut v: Vec<(Vec<u8>, u64)> = dirs.map(|i: usize| (x.path(i), x.size(i))).collect();
+            v.sort();
+            v
+        };
+        for round in 0..60 {
+            for _ in 0..40 {
+                let rec = 100 + r.below(300) as u32;
+                let names: Vec<(u32, String)> =
+                    (0..r.below(5)).map(|k: usize| (24 + r.below(40) as u32, format!("f{rec}_{k}"))).collect();
+                let s = state(rec, false, &names.iter().map(|n: &(u32, String)| (n.0, n.1.as_str())).collect::<Vec<_>>());
+                x.apply(&State { size: rec as u64 * 1000, ..s }, &mut t);
+                truth.insert(rec, names);
+            }
+            x.refresh();
+            x.add_up(&mut t);
+            if round % 9 == 8 {
+                x.compact();
+            }
+            // by hand: the files below each folder, each once
+            let mut below: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
+            for i in (0..x.len()).filter(|&i: &usize| x.visible.has(i) && !x.is_dir(i)) {
+                let mut at = i;
+                while let Some(dir) = x.above(at) {
+                    below.entry(dir).or_default().insert(x.rec[i]);
+                    at = dir;
+                }
+            }
+            for i in (0..x.len()).filter(|&i: &usize| x.visible.has(i) && x.is_dir(i)) {
+                let sum: u64 = below.get(&i).map_or(0, |b: &BTreeSet<u32>| b.iter().map(|&f: &u32| f as u64 * 1000).sum());
+                assert_eq!(x.size(i), sum, "round {round}, {}", String::from_utf8_lossy(&x.path(i)));
+            }
+            // and as a fresh one has them
+            let files = truth.iter().flat_map(|(f, names)| names.iter().map(|n: &(u32, String)| it(*f, n.0, &n.1, false)));
+            let all: Vec<_> = folders.iter().cloned().chain(files).collect();
+            assert_eq!(sizes(&x), sizes(&Index::build(fake::volume(&all), "C:", &[])), "round {round}");
+        }
     }
 
     #[test]
