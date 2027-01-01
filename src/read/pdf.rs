@@ -323,6 +323,8 @@ pub struct Pdf<'a> {
     left: Cell<usize>,
     work: Cell<usize>,
     large: Cell<bool>,
+    /// How many packs of objects are being opened inside each other.
+    deep: Cell<u32>,
 }
 
 impl<'a> Pdf<'a> {
@@ -338,6 +340,7 @@ impl<'a> Pdf<'a> {
             left: Cell::new(MOST),
             work: Cell::new(s.len().saturating_mul(4).saturating_add(4 * MOST)),
             large: Cell::new(false),
+            deep: Cell::new(0),
         };
         p.follow();
         if !p.sound() {
@@ -471,6 +474,10 @@ impl<'a> Pdf<'a> {
         while let Some(n) = s.get(at..).and_then(|s| find(s, b"obj")) {
             at += n + 3;
             let Some((number, from)) = numbered(s, at - 3) else { continue };
+            // a file of nothing but "1 0 obj" would be looked through hundreds of times
+            if !self.spend(400) {
+                break;
+            }
             if !matches!(self.places.get(&number), Some(Place::In(..))) {
                 self.places.insert(number, Place::At(from));
             }
@@ -564,11 +571,18 @@ impl<'a> Pdf<'a> {
         if let Some(p) = self.packs.borrow().get(&n) {
             return p.clone();
         }
+        // A pack can need a number that lies in another pack, and that one the next. Real files don't go deep, and
+        // one that is made to would use up the stack.
+        if self.deep.get() >= 16 {
+            return None;
+        }
         // stays like this if it needs itself
         self.packs.borrow_mut().insert(n, None);
         let Some(&Place::At(at)) = self.places.get(&n) else { return None };
         let Obj::Stream(s) = self.parse(at, Some(n)) else { return None };
+        self.deep.set(self.deep.get() + 1);
         let b = self.data(&s);
+        self.deep.set(self.deep.get() - 1);
         let first = self.get(&s.dict, b"First").index()?;
         let count = self.get(&s.dict, b"N").index()?;
         let mut l = Lex::new(&b, 0, false);

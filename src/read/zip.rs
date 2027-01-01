@@ -100,7 +100,9 @@ impl<'a> Zip<'a> {
             return Err(Why::Unsupported);
         }
         // packing makes nothing bigger, apart from a few bytes
-        if i.entry.size > most as u64 || i.packed > (most + most / 1000 + 1000) as u64 {
+        let room = (most as u64).saturating_add(most as u64 / 1000 + 1000);
+        // what is stored as it is comes out as long as it lies there, whatever the list says
+        if i.entry.size > most as u64 || i.packed > if i.method == 0 { most as u64 } else { room } {
             return Err(Why::TooLarge);
         }
         let at = self.front.checked_add(i.offset).ok_or(Why::Broken)?;

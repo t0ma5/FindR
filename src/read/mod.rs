@@ -177,6 +177,17 @@ pub fn has_meta(name: &str) -> bool {
     media || matches!(kind(name), Some(k) if !matches!(k, Kind::Plain | Kind::Html | Kind::Xml | Kind::Rtf))
 }
 
+thread_local! {
+    /// Called between the parts of a long read.
+    static BETWEEN_READS: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Sets what this thread calls while it reads a file from the disk. A large file on a slow drive takes its time, and
+/// whoever watches must not take that for a file that hangs.
+pub fn while_reading(f: Option<Box<dyn Fn()>>) {
+    BETWEEN_READS.with(|b| *b.borrow_mut() = f);
+}
+
 /// Where the bytes come from: a file on the disk, or something already unpacked.
 #[derive(Clone, Copy)]
 enum Source<'a> {
@@ -196,12 +207,19 @@ impl<'a> Source<'a> {
     fn read_at(&self, at: u64, buf: &mut [u8]) -> Result<usize, Why> {
         match self {
             Source::File(f) => {
+                const PART: usize = 4 << 20;
                 let mut n = 0;
                 while n < buf.len() {
                     let Some(from) = at.checked_add(n as u64) else { break };
-                    match f.seek_read(&mut buf[n..], from) {
+                    let end = buf.len().min(n + PART);
+                    match f.seek_read(&mut buf[n..end], from) {
                         Ok(0) => break,
-                        Ok(k) => n += k,
+                        Ok(k) => {
+                            n += k;
+                            if n < buf.len() {
+                                BETWEEN_READS.with(|b| b.borrow().iter().for_each(|f| f()));
+                            }
+                        }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                         Err(e) => return Err(e.into()),
                     }

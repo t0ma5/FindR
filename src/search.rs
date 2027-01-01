@@ -708,6 +708,14 @@ fn find(x: &Index, pool: &mut Pool, a: &Atom) -> Bits {
             s
         }
         Pattern::Glob(pat, part) => by_name(x, pool, part, &|i| glob(pat, x.search_name(i))),
+        // many endings, as "kind:picture" has: one pass over the names that tries each, not a pass for each
+        Pattern::Ext(list) if list.len() > 1 => {
+            let wants: Vec<Vec<u8>> = list.iter().map(|e: &Vec<u8>| [b".", &e[..]].concat()).collect();
+            by_test(x, pool, &|i: usize| {
+                let name = x.search_name(i);
+                !x.is_dir(i) && wants.iter().any(|w: &Vec<u8>| ends(name, w))
+            })
+        }
         Pattern::Ext(list) => {
             let mut s = Bits::new(x.len());
             for e in list {
@@ -862,6 +870,7 @@ mod tests {
                 "report\\img", "c:\\re", "\\lib", "lib\\", "!e", "zzzz", "c:", "img_1", "a|b|c|zz", "*", "?",
                 "xreportcutecatcafephotoimgindexmodule", "case:CAT", "case:cat", "accents:cafe", "accents:CAFÉ",
                 "case:accents:\"Cute Cat\"", "size:>1kb", "!size:<1gb", "dm:<2020", "cute near:3 cat", "cat near:1 photo",
+                "ext:jpg", "ext:txt;json;rs;Pdf", "kind:picture", "!kind:document", "kind:music report",
             ] {
                 let q = Query::parse(text);
                 let got = search(&x, &mut pool, &q).unwrap();
