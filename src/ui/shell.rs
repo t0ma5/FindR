@@ -107,14 +107,12 @@ impl App {
         const MAY_BECOME_THE_USUAL_ONE: u32 = 1;
         const AND_OPEN_IT: u32 = 4;
         let what = OpenAs { file: p.as_ptr(), class: null(), flags: MAY_BECOME_THE_USUAL_ONE | AND_OPEN_IT };
-        // the file may be another one in the list by the time a program is chosen: what is remembered is its path
-        let id = self.outside(id);
-        let path = self.store.borrow().path(id);
         let r = self.hold(|| unsafe { SHOpenWithDialog(self.window.get(), &what) });
         const SAID_NO: i32 = 0x8007_04C7u32 as i32;
         match r {
             SAID_NO => {}
-            0.. => self.was_opened(id, path),
+            // Windows says so too when the box was only closed: then it must not count as opened
+            0.. => self.after_opening(),
             _ => self.say(text::NOT_OPENED),
         }
     }

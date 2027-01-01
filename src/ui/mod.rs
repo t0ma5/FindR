@@ -1006,6 +1006,10 @@ impl App {
     /// `id`: where it was in the index before it was opened.
     fn was_opened(&self, id: Id, path: Vec<u8>) {
         self.remember(id, path);
+        self.after_opening();
+    }
+
+    fn after_opening(&self) {
         if self.settings.borrow().close {
             unsafe { PostMessageW(self.window.get(), 0x10, 0, 0) };
         }
