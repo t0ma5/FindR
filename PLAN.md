@@ -286,14 +286,19 @@ program and run with full rights. Setup is the one for daily use.
    with a screen reader.
 4. **Inside files.** *Built, in daily test.* Metadata, names in archives, text in documents, then documents in archives. Done when a test folder
    with every file type gives the right hits and FindR's own memory hasn't grown.
-5. **Release.** *Built, not released.* Setup, start with Windows, x64 build, README. The portable version is put off.
+5. **Release.** *Ready, not released.* Setup, start with Windows, x64 build, README, licence. GitHub installs, updates and
+   removes both programs on a fresh Windows before a release. The portable version is put off.
+6. **After 0.1.0: remember what was opened.** An idea of the owner. Files opened before come first when a similar word is
+   typed again: at most about three above the list, the rest stays in the chosen order. The history stays on this PC, can be
+   turned off, and has a "Clear" button.
 
 ## Tools
 
 - Local builds work without Visual Studio, with the Rust target `aarch64-pc-windows-gnullvm` and the linker that comes with
   Rust. It has import libraries for only a few Windows DLLs, so the others are declared with `raw-dylib`.
 - The icon, manifest and version are written by `build.rs`, so no resource compiler is needed.
-- Releases: the MSVC targets, built by GitHub Actions on ARM64 and x64 runners.
+- Releases: the MSVC targets, built by GitHub Actions on ARM64 and x64 runners. A tag `v0.1.0` starts it. The tag must be the
+  version in `Cargo.toml`, and the text is in `docs/releases`.
 
 ## Risks
 

@@ -374,7 +374,15 @@ pub fn uninstall() -> io::Result<()> {
     setup::unregister();
     let (exe, folder) = (installed_exe(), installed_exe().parent().unwrap().to_path_buf());
     if std::fs::remove_file(&exe).is_err() {
-        setup::delete_later(&exe);
+        // It runs still, but it can be moved. Left in its place, Windows would delete it at the next start, and with it
+        // a FindR that was installed again until then.
+        let windows = std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into());
+        let aside = Path::new(&windows).join("Temp").join(format!("findr-{}.old", std::process::id()));
+        if std::fs::rename(&exe, &aside).is_ok() {
+            setup::delete_later(&aside);
+        } else {
+            setup::delete_later(&exe);
+        }
     }
     if std::fs::remove_dir(&folder).is_err() {
         setup::delete_later(&folder);

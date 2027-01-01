@@ -271,10 +271,12 @@ pub fn close_others(but: sys::Handle) {
 
 /// `findr uninstall`, also what the list of installed apps starts. The settings stay.
 pub fn remove() -> io::Result<()> {
+    close_others(null_mut());
     if sys::is_admin() {
+        // without the question of Windows there is only this one process
+        let _ = start_with_windows(false);
         return uninstall();
     }
-    close_others(null_mut());
     let r = as_admin("uninstall");
     const SAID_NO: i32 = 1223;
     let text = match &r {

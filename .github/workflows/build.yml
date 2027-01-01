@@ -55,6 +55,9 @@ jobs:
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item "target/$env:CARGO_BUILD_TARGET/release/findr.exe" "dist/findr-${{ matrix.name }}.exe"
 
+      - name: Install, update and remove it
+        run: ./.github/setup-test.ps1 "dist/findr-${{ matrix.name }}.exe"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: findr-${{ matrix.name }}
@@ -85,10 +88,16 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Check the version
+        run: |
+          if ("v$((Select-String '^version = "(.+)"' Cargo.toml).Matches[0].Groups[1].Value)" -ne $env:GITHUB_REF_NAME) {
+            throw "The tag is not the version in Cargo.toml"
+          }
+
       - name: Write checksums
         run: |
-          Copy-Item assets/OFL.txt dist
-          $lines = foreach ($file in "findr-arm64.exe", "findr-x64.exe", "OFL.txt") {
+          Copy-Item assets/OFL.txt, LICENSE dist
+          $lines = foreach ($file in "findr-arm64.exe", "findr-x64.exe", "LICENSE", "OFL.txt") {
             $hash = (Get-FileHash "dist/$file" -Algorithm SHA256).Hash.ToLower()
             "$hash  $file`n"
           }
@@ -99,5 +108,5 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: >
           gh release create $env:GITHUB_REF_NAME
-          dist/findr-arm64.exe dist/findr-x64.exe dist/OFL.txt dist/SHA256SUMS.txt
-          --repo $env:GITHUB_REPOSITORY --verify-tag --title "FindR $env:GITHUB_REF_NAME" --generate-notes
+          dist/findr-arm64.exe dist/findr-x64.exe dist/LICENSE dist/OFL.txt dist/SHA256SUMS.txt
+          --repo $env:GITHUB_REPOSITORY --verify-tag --title "FindR $env:GITHUB_REF_NAME" --notes-file docs/releases/$env:GITHUB_REF_NAME.md

@@ -2,7 +2,8 @@
 name = "findr"
 version = "0.1.0"
 edition = "2021"
-description = "File indexer for Windows ARM. Light, fast and Rust(y)"
+description = "Finds files and folders by name on Windows. Simple, light and Rust(y)"
+license = "AGPL-3.0-only"
 repository = "https://github.com/t0ma5/FindR"
 publish = false
 build = "build.rs"

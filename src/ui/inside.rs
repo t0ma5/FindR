@@ -2,6 +2,7 @@
 
 use super::*;
 use findr_core::read;
+use findr_core::store::merge_in;
 use findr_core::reader::{start, Entry, Job, Link, Progress, PROBLEMS};
 
 pub struct Inside {
@@ -294,7 +295,12 @@ impl App {
     /// The rows again, without what is gone.
     pub fn show_found(&self) {
         let i = &self.inside;
-        let first = self.rows.borrow().is_empty();
+        // nobody has moved yet: then the first row stays the chosen one, whatever comes in above it
+        let list = self.list.get();
+        let (count, chosen, top) = unsafe {
+            (SendMessageW(list, 0x1032, 0, 0), SendMessageW(list, 0x100C, usize::MAX, 2), SendMessageW(list, 0x1027, 0, 0))
+        };
+        let first = self.rows.borrow().is_empty() || count == 1 && chosen == 0 && top == 0;
         let rows: Vec<Id> = {
             let store = self.store.borrow();
             let there = |id: &Id| {
@@ -302,7 +308,10 @@ impl App {
                 !store.drives[o.drive()].is_dead(o.slot())
             };
             let hits = i.hits.borrow();
-            i.by_name.borrow().iter().copied().chain(hits.iter().map(|h| h.1)).filter(there).collect()
+            let names: Vec<Id> = i.by_name.borrow().iter().copied().filter(there).collect();
+            let hits: Vec<Id> = hits.iter().map(|h| h.1).filter(there).collect();
+            let (sort, down) = self.sort.get();
+            merge_in(&names, hits, down, |id| self.sort_key(id, sort))
         };
         // the first ones are shown like a new search: the first row is chosen
         self.show_rows(Query::parse(&self.typed()), rows, !first);
@@ -356,6 +365,23 @@ impl App {
             p.extend(self.inside.entries.borrow()[id.slot()].1.name.encode_utf16());
         }
         p
+    }
+
+    fn sort_key(&self, id: Id, sort: Sort) -> (u64, String) {
+        if matches!(sort, Sort::Name | Sort::Path) {
+            let a = self.about(id);
+            let t = if sort == Sort::Name { [a.name, a.folder] } else { [a.folder, a.name] };
+            return (0, t.join("\\").to_ascii_lowercase());
+        }
+        let (size, mtime) = if id.is_in_archive() {
+            let e = &self.inside.entries.borrow()[id.slot()].1;
+            (e.size, e.mtime)
+        } else {
+            let store = self.store.borrow();
+            let (x, i) = (&store.drives[id.drive()], id.slot());
+            (if x.is_dir(i) { 0 } else { x.size(i) }, x.mtime[i])
+        };
+        (if sort == Sort::Size { size } else { mtime as u64 }, String::new())
     }
 
     pub fn about(&self, id: Id) -> About {

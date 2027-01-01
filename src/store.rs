@@ -112,6 +112,22 @@ fn merge<T: Copy>(a: &[T], b: &[T], cmp: &(dyn Fn(&T, &T) -> Ordering + Sync)) -
 }
 
 /// Compares two items in full.
+/// Puts more things into a list that is in order already, without looking at all of it. `down`: the largest first.
+pub fn merge_in<T: Copy, K: Ord>(list: &[T], more: Vec<T>, down: bool, key: impl Fn(T) -> K) -> Vec<T> {
+    let mut more: Vec<(K, T)> = more.into_iter().map(|t| (key(t), t)).collect();
+    more.sort_by(|a, b| if down { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) });
+    let mut out = Vec::with_capacity(list.len() + more.len());
+    let mut rest = list;
+    for (k, t) in more {
+        let n = rest.partition_point(|&x| if down { key(x) >= k } else { key(x) <= k });
+        out.extend_from_slice(&rest[..n]);
+        out.push(t);
+        rest = &rest[n..];
+    }
+    out.extend_from_slice(rest);
+    out
+}
+
 fn compare(drives: &[Index], sort: Sort, a: Id, b: Id) -> Ordering {
     let (x, y) = (&drives[a.drive()], &drives[b.drive()]);
     let (i, k) = (a.slot(), b.slot());
@@ -342,6 +358,14 @@ impl Default for Store {
 mod tests {
     use super::*;
     use crate::index::fake;
+
+    #[test]
+    fn merges_in_order() {
+        assert_eq!(merge_in(&[1, 3, 5], vec![4, 0, 9, 3], false, |x| x), [0, 1, 3, 3, 4, 5, 9]);
+        assert_eq!(merge_in(&[5, 3, 1], vec![4, 0, 9], true, |x| x), [9, 5, 4, 3, 1, 0]);
+        assert_eq!(merge_in(&[], vec![2, 1], false, |x| x), [1, 2]);
+        assert_eq!(merge_in(&[2, 1], vec![], true, |x| x), [2, 1]);
+    }
 
     #[test]
     fn order_stays_right_while_files_change() {

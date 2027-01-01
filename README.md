@@ -17,9 +17,10 @@ FindR finds files and folders by name on Windows. Press a keyboard shortcut, typ
 
 ## Install
 
-FindR is made for Windows 11, on ARM64 and x64. So far it is in daily use only on ARM64. On x64 it passes its automatic tests, and Windows 10 is not tested.
+FindR is made for Windows 11, on ARM64 and x64. Windows 10 is not tested.
 
-There is no release yet. When there is one, get `findr-arm64.exe` or `findr-x64.exe` from the [releases](https://github.com/t0ma5/FindR/releases), start it and choose "Install". Until then you can [build it yourself](#building).
+1. Get the program from the [latest release](https://github.com/t0ma5/FindR/releases/latest): `findr-x64.exe` for most PCs, `findr-arm64.exe` for PCs with a Snapdragon or another ARM processor. Nothing there yet? The first release is being prepared, and until then you can [build it yourself](#building).
+2. Start it and choose "Install".
 
 Windows asks for admin rights once, [for a small service](#why-it-needs-a-service). FindR then starts with Windows and waits for Ctrl+Space. The program is not signed, so Windows may warn before it starts.
 
@@ -75,6 +76,8 @@ Nobody has to remember these. The menus Kind, Date, Size and Match, below the se
 A plain word also matches the folders above a file. Capital letters and accents make no difference: `cafe` finds `Cafés`.
 
 ## Looking inside files
+
+![FindR searches inside archives: files with "invoice" in their name are found in ZIP, 7z and TAR files](docs/pictures/archives.png)
 
 Two buttons below the search field. Both are off each time the window opens. Files are opened at that moment, so this takes longer than searching for names. Results come in one by one, and you can cancel.
 
@@ -175,6 +178,8 @@ cargo build --release
 
 The program is then `target\release\findr.exe`.
 
-## Fonts
+## Licence
 
-FindR uses the Montserrat font, under the SIL Open Font License. The licence text is in [assets/OFL.txt](assets/OFL.txt).
+Copyright (C) 2027 t0ma5. FindR is free software under the [GNU Affero General Public License, version 3](LICENSE) (AGPL-3.0-only): you may use, change and share it. What you publish of it has to stay under the same licence, with its source code. It comes without any warranty.
+
+The font Montserrat in it keeps its own licence, the [SIL Open Font License](assets/OFL.txt).
