@@ -53,8 +53,9 @@ impl App {
             return;
         }
         let Ok(path) = String::from_utf8(path) else { return };
-        // another window may have written something since
-        let mut list = opened::load();
+        // another window may have written something since. If the file can't be read just now, what is known here
+        // must not be lost
+        let mut list = opened::read().unwrap_or_else(|_| self.opened.list.borrow().iter().map(|o| o.0.clone()).collect());
         opened::add(&mut list, path);
         // not worth a message: the file was opened, and that is what counts
         let _ = opened::save(&list);

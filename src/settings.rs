@@ -1,11 +1,16 @@
 //! `%APPDATA%\FindR\settings.txt`: a few lines that can also be written by hand.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn MultiByteToWideChar(page: u32, flags: u32, s: *const u8, n: i32, out: *mut u16, max: i32) -> i32;
+}
 
 const FIRST_TEXT: &str = "\
 # Settings of FindR. Lines with # in front do nothing.
-# Changes made here by hand count from the next start of FindR.
+# Changes made here by hand count when the Settings page of FindR is opened, or at its next start.
 
 shortcut = Ctrl+Space
 
@@ -151,7 +156,43 @@ pub fn load() -> Settings {
 
 /// None when there is no file, or none that can be read.
 pub fn read() -> Option<Settings> {
-    std::fs::read_to_string(file()).ok().map(|t| parse(&t))
+    std::fs::read(file()).ok().map(|b| parse(&decode(&b)))
+}
+
+/// The text of a file that was written by hand. Editors save in different ways: UTF-8, UTF-16 with its mark in front,
+/// and old ones in the letters of the system (ANSI). All of them are read, so that no setting is ignored without a word.
+fn decode(bytes: &[u8]) -> String {
+    let utf16 = |b: &[u8], number: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = b.chunks_exact(2).map(|c: &[u8]| number([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&units)
+    };
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => return utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => return utf16(rest, u16::from_be_bytes),
+        _ => {}
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+    const OF_THE_SYSTEM: u32 = 0;
+    let mut out = vec![0u16; bytes.len()];
+    // SAFETY: there is never more UTF-16 than there were bytes, and `out` has room for that
+    let n = unsafe {
+        MultiByteToWideChar(OF_THE_SYSTEM, 0, bytes.as_ptr(), bytes.len() as i32, out.as_mut_ptr(), out.len() as i32)
+    };
+    String::from_utf16_lossy(&out[..n.max(0) as usize])
+}
+
+/// Writes a file in one go: first beside it, then in its place. So a crash or a full disk in the middle leaves the old
+/// file whole, and nobody reads half of the new one.
+pub fn write_whole(to: &Path, data: &[u8]) -> io::Result<()> {
+    std::fs::create_dir_all(to.parent().unwrap_or(Path::new("")))?;
+    let beside = to.with_extension("new");
+    let done = std::fs::write(&beside, data).and_then(|()| std::fs::rename(&beside, to));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&beside);
+    }
+    done
 }
 
 /// The text with other values for one setting, where the old ones were. Everything else stays as it is.
@@ -195,19 +236,18 @@ fn with(text: &str, s: &Settings) -> String {
 }
 
 fn read_or_first() -> io::Result<String> {
-    match std::fs::read_to_string(file()) {
+    match std::fs::read(file()) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(FIRST_TEXT.to_string()),
-        r => r,
+        r => r.map(|b| decode(&b)),
     }
 }
 
-/// Also makes the file if there is none yet.
+/// Also makes the file if there is none yet. It is written as UTF-8, whatever it was before.
 pub fn save(s: &Settings) -> io::Result<()> {
     let old = read_or_first()?;
     let new = with(&old, s);
     if new != old || !file().exists() {
-        std::fs::create_dir_all(file().parent().unwrap())?;
-        std::fs::write(file(), new)?;
+        write_whole(&file(), new.as_bytes())?;
     }
     Ok(())
 }
@@ -225,6 +265,40 @@ mod tests {
         for t in ["", "A", "Shift+A", "Ctrl", "Ctrl+A+B", "Ctrl+F25", "Ctrl+Ä", "Space"] {
             assert_eq!(Shortcut::parse(t), None, "{t}");
         }
+    }
+
+    #[test]
+    fn reads_what_any_editor_saved() {
+        let text = "# Küche\r\nexclude = C:\\Björk\r\nshortcut = Alt+X\r\n";
+        let want = parse(text);
+        assert_eq!((want.exclude[0].as_str(), want.shortcut.to_string()), ("C:\\Björk", "Alt+X".to_string()));
+        assert_eq!(parse(&decode(text.as_bytes())), want);
+        assert_eq!(parse(&decode(&[&[0xEF, 0xBB, 0xBF][..], text.as_bytes()].concat())), want);
+        for (mark, bytes) in [([0xFF, 0xFE], u16::to_le_bytes as fn(u16) -> [u8; 2]), ([0xFE, 0xFF], u16::to_be_bytes)] {
+            let mut b = mark.to_vec();
+            b.extend(text.encode_utf16().flat_map(bytes));
+            assert_eq!(parse(&decode(&b)), want);
+            // half a letter at the end does no harm
+            b.push(0);
+            assert_eq!(parse(&decode(&b)), want);
+        }
+        // the letters of the system: which letter 0xF6 is depends on the PC, but the line is there, and the next one too
+        let ansi = b"exclude = C:\\Bj\xF6rk\r\nshortcut = Alt+X\r\n";
+        let s = parse(&decode(ansi));
+        assert!(s.exclude.len() == 1 && s.exclude[0].starts_with("C:\\Bj") && !s.exclude[0].contains('\u{FFFD}'));
+        assert_eq!(s.shortcut.to_string(), "Alt+X");
+        assert_eq!(decode(b""), "");
+    }
+
+    #[test]
+    fn written_in_one_go() {
+        let dir = std::env::temp_dir().join(format!("findr settings {}", std::process::id()));
+        let to = dir.join("deep").join("opened.dat");
+        write_whole(&to, b"one").unwrap();
+        write_whole(&to, b"two").unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"two");
+        assert_eq!(std::fs::read_dir(to.parent().unwrap()).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

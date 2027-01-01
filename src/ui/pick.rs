@@ -86,6 +86,9 @@ impl App {
     }
 
     pub fn start_pick(&self, what: For) {
+        // nothing from before: not an Undo without its note, and not an Enter that waited when the window went away
+        self.undo.borrow_mut().take();
+        self.pick_late.set(None);
         *self.pick.borrow_mut() = Some(Pick { what, at: None, shown: Vec::new(), number: 0 });
         let cue = match what {
             For::Exclude => text::pick::EXCLUDE,
