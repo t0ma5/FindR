@@ -109,6 +109,8 @@ Open the menu (the three dots) and choose "Settings". The lists there are empty 
 
 - **Shortcut.** The keys that open FindR. If another program already uses them, FindR says so.
 - **Close after opening a file.** On at first. Only the window closes, FindR stays ready.
+- **Show opened files first.** On at first. Up to 3 files you opened with FindR before come first when they fit the search, marked "Opened". Click on a column for the plain order.
+- **Forget opened files.** Clears that list. FindR remembers the last 100.
 - **Start with Windows.** Without a window, so that the shortcut works at once.
 - **Left out.** Folders that are not found, with everything in them. This saves memory, too.
 - **More places.** Folders or whole drives on USB, network and encrypted drives. FindR reads them once and then watches them for changes. When a drive goes away, its names are dropped, and when it comes back, it is read again. Some drives don't tell when files change: for those, "Read them again every night" reads all added folders again at 3:00. This switch shows up once a folder is added.
@@ -125,6 +127,7 @@ What you remove from a list can be brought back with Undo for 5 seconds.
 |---|---|
 | `shortcut = Ctrl+Space` | The keys that open FindR |
 | `close = no` | Keeps the window open after a file was opened |
+| `remember = no` | Doesn't remember opened files and doesn't show them first |
 | `exclude = C:\Windows` | Leaves out a folder. One line for each folder |
 | `folder = E:\Photos` | Adds a folder or drive. One line for each |
 | `list = C:\Lists\old disk.findr` | Adds a file list. One line for each |
@@ -151,8 +154,8 @@ If some of the names come from a folder you added, FindR warns first: on an encr
 
 - FindR sends nothing over the internet, also no statistics. It uses the network only to read network folders you add.
 - It doesn't look for updates by itself. "Check for updates" in the settings opens the release page in your browser.
-- The list of your files is kept in memory only. It is written to disk only when you save results.
-- The app writes one file by itself: its settings, a small text file at `%APPDATA%\FindR\settings.txt`. The folders and file lists you choose in the settings are named in it.
+- The list of your files is kept in memory only. It is written to disk only when you save results, except for the files you open, see below.
+- The app writes two small files by itself, in `%APPDATA%\FindR`. `settings.txt` is a text file and names the folders and file lists you choose in the settings. `opened.dat` holds the paths of the last 100 files you opened with FindR, but not what you typed. Windows encrypts it, so that only your Windows account can read it. You can clear it or turn it off in the settings.
 
 ## Why it needs a service
 

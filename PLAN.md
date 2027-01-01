@@ -288,9 +288,9 @@ program and run with full rights. Setup is the one for daily use.
    with every file type gives the right hits and FindR's own memory hasn't grown.
 5. **Release.** *Ready, not released.* Setup, start with Windows, x64 build, README, licence. GitHub installs, updates and
    removes both programs on a fresh Windows before a release. The portable version is put off.
-6. **After 0.1.0: remember what was opened.** An idea of the owner. Files opened before come first when a similar word is
-   typed again: at most about three above the list, the rest stays in the chosen order. The history stays on this PC, can be
-   turned off, and has a "Clear" button.
+6. **Opened files first.** *Built, before 0.1.0.* Files opened before come first when a search finds them again: at most three,
+   marked "Opened", the rest stays in order. A click on a column gives the plain order until the window opens again. Only
+   the last 100 paths are kept, no search words, encrypted with the Windows account, because they can lie on an encrypted drive.
 
 ## Tools
 
