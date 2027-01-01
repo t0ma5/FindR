@@ -20,6 +20,8 @@ pub enum Act {
     Nothing,
     Shortcut,
     Close,
+    Remember,
+    Forget,
     Autostart,
     AddExclude,
     RemoveExclude(usize),
@@ -76,6 +78,8 @@ pub enum Undo {
     Settings(Box<Settings>),
     /// The path now, and the one before.
     Rename(Vec<u16>, Vec<u16>),
+    /// What was opened before.
+    Opened(Vec<String>),
 }
 
 const REPOSITORY: &str = "https://github.com/t0ma5/FindR";
@@ -241,6 +245,10 @@ impl App {
         add(t::SHORTCUT, &self.shortcut.get().to_string(), Act::Shortcut, None);
 
         add(t::CLOSE, t::CLOSE_NOTE, Act::Close, Some(s.close));
+        add(t::REMEMBER, t::REMEMBER_NOTE, Act::Remember, Some(s.remember));
+        if self.opened_count() > 0 {
+            add(t::FORGET, &t::forget_note(self.opened_count()), Act::Forget, None);
+        }
         // another copy of the program would not be the one that starts
         if std::env::current_exe().is_ok_and(|e| e == service::installed_exe()) {
             add(t::AUTOSTART, t::AUTOSTART_NOTE, Act::Autostart, Some(setup::starts_with_windows()));
@@ -314,6 +322,18 @@ impl App {
             Act::Close => {
                 new.close = !new.close;
                 self.change(new);
+                return;
+            }
+            Act::Remember => {
+                new.remember = !new.remember;
+                self.change(new);
+                return;
+            }
+            Act::Forget => {
+                let Some(list) = self.forget_opened() else { return self.say(text::NOT_SAVED) };
+                self.make_lines();
+                self.say(text::FORGOTTEN);
+                *self.undo.borrow_mut() = Some(Undo::Opened(list));
                 return;
             }
             Act::Daily => {
@@ -391,6 +411,10 @@ impl App {
         match u {
             Undo::Settings(s) => {
                 self.change(*s);
+            }
+            Undo::Opened(list) => {
+                self.bring_back_opened(&list);
+                self.make_lines();
             }
             Undo::Rename(now, before) => {
                 if let Some(problem) = files::move_file(&now, &before) {

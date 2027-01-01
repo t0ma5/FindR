@@ -333,6 +333,39 @@ impl Store {
         out
     }
 
+    /// This path is still at this place.
+    pub fn is_at(&self, id: Id, path: &str) -> bool {
+        let Some(x) = self.drives.get(id.drive()) else { return false };
+        let i = id.slot();
+        i < x.len() && !x.is_dead(i) && path.as_bytes().ends_with(x.names.get(i)) && x.path(i) == path.as_bytes()
+    }
+
+    /// Where these paths are. One pass over all names, and most are ruled out by their length.
+    pub fn find_paths(&self, paths: &[&str]) -> Vec<Option<Id>> {
+        let mut by_len: Vec<Vec<usize>> = Vec::new();
+        for (k, p) in paths.iter().enumerate() {
+            let n = p.len() - p.rfind('\\').map_or(0, |i| i + 1);
+            by_len.resize_with(by_len.len().max(n + 1), Vec::new);
+            by_len[n].push(k);
+        }
+        let mut out = vec![None; paths.len()];
+        // file lists last: what is really there counts more
+        for offline in [false, true] {
+            for (d, x) in self.drives.iter().enumerate().filter(|d| d.1.offline == offline) {
+                for i in 0..x.len() {
+                    let name = x.names.get(i);
+                    for &k in by_len.get(name.len()).into_iter().flatten() {
+                        let id = Id::new(d, i);
+                        if out[k].is_none() && paths[k].as_bytes().ends_with(name) && self.is_at(id, paths[k]) {
+                            out[k] = Some(id);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn path(&self, id: Id) -> Vec<u8> {
         self.drives[id.drive()].path(id.slot())
     }

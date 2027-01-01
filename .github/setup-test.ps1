@@ -40,13 +40,14 @@ Assert-That ($app.PrivateMemorySize64 -gt 20MB) 'the app has read the names'
 
 Invoke-FindR $Exe "install $sid"
 Assert-That ((Get-Service FindR).Status -eq 'Running') 'the service runs after an update'
+if (-not (Test-Path $run)) { New-Item $run | Out-Null }
 Set-ItemProperty $run FindR "`"$place`" --hidden"
 
 Invoke-FindR $place 'uninstall'
 Start-Sleep -Seconds 2
 Assert-That (-not (Get-Service FindR -ErrorAction SilentlyContinue)) 'the service is gone'
 Assert-That (-not (Test-Path $place)) 'the program is gone'
-Assert-That (-not (Test-Path (Split-Path $place))) 'its folder is gone'
+Assert-That (-not (Test-Path (Split-Path $place))) "its folder is gone $(Get-ChildItem (Split-Path $place) -ErrorAction SilentlyContinue)"
 Assert-That (-not (Test-Path $apps)) 'it is not in the list of apps'
 Assert-That (-not (Test-Path $link)) 'it is not in the start menu'
 Assert-That ($null -eq (Get-ItemProperty $run).FindR) 'it does not start with Windows'

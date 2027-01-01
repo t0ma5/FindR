@@ -30,6 +30,8 @@ pub const SAVE: &str = "Save";
 pub const CANCEL: &str = "Cancel";
 pub const UNDO: &str = "Undo";
 pub const OFFLINE: &str = "Offline · ";
+pub const OPENED: &str = "Opened · ";
+pub const FORGOTTEN: &str = "Forgotten";
 pub const SORT: [&str; 4] = ["Sort by name", "Sort by path", "Sort by size", "Sort by date"];
 pub const SAVE_RESULTS: &str = "Save results";
 pub const SETTINGS: &str = "Settings";
@@ -111,6 +113,9 @@ pub mod settings {
     pub const SHORTCUT: &str = "Shortcut that opens FindR";
     pub const CLOSE: &str = "Close after opening a file";
     pub const CLOSE_NOTE: &str = "Only the window. The shortcut opens it again";
+    pub const REMEMBER: &str = "Show opened files first";
+    pub const REMEMBER_NOTE: &str = "Up to 3 files you opened before, when they fit the search";
+    pub const FORGET: &str = "Forget opened files";
     pub const LEFT_OUT: &str = "Left out";
     pub const ADD_EXCLUDE: &str = "Leave out a folder";
     pub const ADD_EXCLUDE_NOTE: &str = "It is not found, with everything in it. Saves memory, too";
@@ -131,6 +136,11 @@ pub mod settings {
     pub const REMOVE: &str = "Remove";
     pub const ON: &str = "on";
     pub const OFF: &str = "off";
+
+    pub fn forget_note(n: usize) -> String {
+        let n = if n == 1 { "1 is".to_string() } else { format!("{n} are") };
+        format!("{n} remembered, only on this PC and encrypted")
+    }
 
     pub fn updates_note(version: &str) -> String {
         format!("Running version {version}. Click to see the latest release")

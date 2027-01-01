@@ -12,6 +12,9 @@ shortcut = Ctrl+Space
 # Keep the window open after opening a file:
 # close = no
 
+# Don't show files first that were opened before:
+# remember = no
+
 # Folders to leave out, one in each line:
 # exclude = C:\\Windows
 
@@ -103,6 +106,8 @@ pub struct Settings {
     pub shortcut: Shortcut,
     /// The window closes after a file was opened.
     pub close: bool,
+    /// What was opened before comes first.
+    pub remember: bool,
     pub exclude: Vec<String>,
     pub folders: Vec<String>,
     pub lists: Vec<String>,
@@ -117,6 +122,7 @@ fn parse(text: &str) -> Settings {
     let mut s = Settings {
         shortcut: Shortcut::DEFAULT,
         close: true,
+        remember: true,
         exclude: Vec::new(),
         folders: Vec::new(),
         lists: Vec::new(),
@@ -127,6 +133,7 @@ fn parse(text: &str) -> Settings {
         match (name.trim(), value.trim().trim_matches('"')) {
             ("shortcut", v) => s.shortcut = Shortcut::parse(v).unwrap_or(Shortcut::DEFAULT),
             ("close", v) => s.close = !v.eq_ignore_ascii_case("no"),
+            ("remember", v) => s.remember = !v.eq_ignore_ascii_case("no"),
             ("exclude", v) if !v.is_empty() => s.exclude.push(v.to_string()),
             ("folder", v) if !v.is_empty() => s.folders.push(v.trim_end_matches('\\').to_string()),
             ("list", v) if !v.is_empty() => s.lists.push(v.to_string()),
@@ -181,6 +188,7 @@ fn with(text: &str, s: &Settings) -> String {
     put("list", old.lists != s.lists, &s.lists);
     let yes = |on: bool| [if on { "yes" } else { "no" }.to_string()];
     put("close", old.close != s.close, &yes(s.close));
+    put("remember", old.remember != s.remember, &yes(s.remember));
     put("daily", old.daily != s.daily, &yes(s.daily));
     t
 }
@@ -231,6 +239,8 @@ mod tests {
         t.folders = vec!["Z:".into(), r"\\server\share".into()];
         t.daily = true;
         assert!(t.close);
+        assert!(t.remember);
+        t.remember = false;
         t.close = false;
         assert_eq!(parse(&with(&new, &t)), t);
         assert!(with(&new, &t).starts_with("# mine\r\nexclude = D:\\Old stuff\r\nshortcut"));

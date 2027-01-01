@@ -6,6 +6,7 @@
 
 mod ffi;
 mod files;
+mod first;
 mod filters;
 mod inside;
 mod page;
@@ -122,6 +123,9 @@ struct App {
     rename_proc: Cell<Option<Proc>>,
     held: Cell<bool>,
     inside: Inside,
+    opened: first::Opened,
+    /// A column was clicked since the window opened.
+    sorted: Cell<bool>,
     filters: Cell<[Rect; 4]>,
     pick: RefCell<Option<pick::Pick>>,
     pick_field: Cell<H>,
@@ -167,6 +171,8 @@ thread_local! {
         images: Cell::new(null_mut()),
         install: Cell::new(Rect { left: 0, top: 0, right: 0, bottom: 0 }),
         took: [Cell::new(0), Cell::new(0)],
+        opened: Default::default(),
+        sorted: Cell::new(false),
         page: Cell::new(Page::Search),
         settings: RefCell::new(settings::load()),
         watching: RefCell::default(),
@@ -517,7 +523,8 @@ impl App {
     }
 
     /// `again`: the selection and the place in the list stay.
-    fn show_rows(&self, q: Query, rows: Vec<Id>, again: bool) {
+    fn show_rows(&self, q: Query, mut rows: Vec<Id>, again: bool) {
+        self.opened_first(&mut rows);
         let kept = if again { self.selected() } else { Vec::new() };
         let n = rows.len();
         *self.query.borrow_mut() = q;
@@ -604,6 +611,7 @@ impl App {
     fn set_sort(&self, s: Sort) {
         let (old, turned) = self.sort.get();
         let natural = matches!(s, Sort::Size | Sort::Date);
+        self.sorted.set(true);
         self.sort.set((s, if s == old { !turned } else { natural }));
         self.search(false);
     }
@@ -712,6 +720,9 @@ impl App {
             }
             renumbered |= s.tidy();
         }
+        if renumbered {
+            self.place_opened(true);
+        }
         if renumbered && visible {
             self.search(false);
         } else if renumbered {
@@ -729,6 +740,7 @@ impl App {
         unsafe {
             if IsWindowVisible(w) == 0 {
                 self.place();
+                self.place_opened(false);
                 self.search(false);
             }
             SendMessageW(self.edit.get(), 0xB1, 0, -1); // select what was typed, so typing replaces it
@@ -760,6 +772,7 @@ impl App {
             self.refresh.set(false);
             self.note.borrow_mut().clear();
             self.undo.borrow_mut().take();
+            self.sorted.set(false);
             ShowWindow(self.window.get(), 0);
             // the rows are found again when the window opens
             *self.rows.borrow_mut() = Vec::new();
@@ -875,10 +888,12 @@ impl App {
             5 | 1223 => {} // the user said no to the question of Windows
             0..=32 => self.say(text::NOT_OPENED),
             // later, because the list may be in the middle of a double click
-            _ if self.settings.borrow().close => unsafe {
-                PostMessageW(self.window.get(), 0x10, 0, 0);
-            },
-            _ => {}
+            _ => {
+                self.remember(id);
+                if self.settings.borrow().close {
+                    unsafe { PostMessageW(self.window.get(), 0x10, 0, 0) };
+                }
+            }
         }
     }
 
@@ -1299,6 +1314,9 @@ impl App {
         if offline {
             p.insert(0, (utf16(text::OFFLINE), f.note, FORE));
         }
+        if self.is_opened(d.item as usize) {
+            p.insert(0, (utf16(text::OPENED), f.note, FORE));
+        }
         pen.runs(&p, at(1).left, at(1).right - at(1).left, r.top, line);
         if !dir {
             pen.right(&text::size(size), f.note, QUIET, at(2));
@@ -1523,6 +1541,7 @@ impl App {
         self.shortcut.set(s);
         if !self.offers.get() {
             self.taken.set(!self.register(s));
+            self.load_opened();
             self.sync_places(false);
         }
     }
@@ -1656,7 +1675,8 @@ impl App {
                         let Some(&id) = self.rows.borrow().get(d.item.item as usize) else { return };
                         // also for what lies in an archive
                         let a = self.about(id);
-                        let mut t = format!("{}, {}", a.name, a.folder);
+                        let before = if self.is_opened(d.item.item as usize) { text::OPENED } else { "" };
+                        let mut t = format!("{}, {before}{}", a.name, a.folder);
                         if !a.dir {
                             t += &format!(", {}", text::size(a.size));
                         }
