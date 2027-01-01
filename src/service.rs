@@ -1,9 +1,10 @@
 //! The part that runs with full rights. It can do two things: send the names, sizes and dates of a drive, and keep
-//! sending what changes. It takes one letter from outside and writes nothing to the disk.
+//! sending what changes. It takes one letter from outside and writes no files; only on a drive that has no change
+//! journal it turns the journal on.
 
 use crate::ntfs::Table;
 use crate::setup;
-use crate::sys::{self, wide, Changes, Handle, Pipe, Volume};
+use crate::sys::{self, wide, Changes, Handle, Journal, Pipe, Volume};
 use crate::wire;
 use std::ffi::c_void;
 use std::io;
@@ -62,6 +63,37 @@ fn changed(block: &[u8], not_before: u64, out: &mut Vec<u32>) {
             }
         }
         o += len;
+    }
+}
+
+/// A place in the journal from which nothing that happened at or after `since` is missed, without reading all the
+/// megabytes before it.
+///
+/// Reading can only begin where an entry begins. Entries never cross a border of 4096 bytes, so an entry begins at
+/// each such border, and the entries are in the order of their times: the border is looked for by halving. If
+/// Windows takes one of these places not, the answer is the start of the journal, as safe as it is slow.
+fn start(watch: &Volume, journal: &Journal, since: u64) -> i64 {
+    const PAGE: i64 = 4096;
+    // the time of the first entry from `at` on
+    let mut buf = vec![0u8; 4096];
+    let mut time = |at: i64| -> io::Result<Option<u64>> {
+        let n = watch.read_journal(journal.id, at, REASONS, &mut buf)?;
+        let entry = buf.get(8..n).unwrap_or_default();
+        Ok(entry.get(32..40).map(|t: &[u8]| u64::from_le_bytes(t.try_into().unwrap())))
+    };
+    // everything before `low` is older than `since`
+    let (mut low, mut high) = (journal.first, journal.next);
+    loop {
+        let mid = (low + (high - low) / 2) & !(PAGE - 1);
+        if mid <= low {
+            return low;
+        }
+        match time(mid) {
+            Ok(Some(t)) if t < since => low = mid,
+            // newer, or nothing that counts from here on: earlier is always right
+            Ok(_) => high = mid,
+            Err(_) => return journal.first,
+        }
     }
 }
 
@@ -124,13 +156,12 @@ fn follow(pipe: &Pipe, drive: &str, step: &std::cell::Cell<&str>) -> io::Result<
 
     step.set("reading the change journal");
     let mut buf = vec![0u8; 64 << 10];
-    // From its start: Windows takes only places where an entry begins. The start is asked again, because the oldest
-    // entries can have gone while the table was read.
+    // The journal is asked again, because its oldest entries can have gone while the table was read.
     let now = watch.journal()?;
     if now.id != journal.id {
         return Err(io::Error::from_raw_os_error(OVERWRITTEN));
     }
-    let mut at = now.first;
+    let mut at = start(&watch, &now, since);
     let mut records = Vec::new();
     // what happened shortly before and while we were reading
     loop {
