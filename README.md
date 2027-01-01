@@ -7,7 +7,7 @@ FindR finds files and folders by name on Windows. Press a keyboard shortcut, typ
 ## What it does
 
 - **Fast.** New results appear with every key press, in less than 10 milliseconds for most searches over 1.2 million names.
-- **Small.** One program file of 1.5 MB. It uses about 90 MB of memory for 1.2 million names, and less when you leave out folders.
+- **Small.** One program file of 1.6 MB. It uses about 90 MB of memory for 1.2 million names, and less when you leave out folders.
 - **Forgiving.** `cafe` finds `Cafés`, and `cute cat` finds `cute-cat.jpg` and `cat_cute.png`.
 - **Always up to date.** New, renamed and deleted files show up at once.
 - **Shows what fills your drive.** Folders have a size, too: type `folder:` and click on "Size".
@@ -16,6 +16,41 @@ FindR finds files and folders by name on Windows. Press a keyboard shortcut, typ
 - **Private.** Nothing is sent over the internet.
 
 ![FindR searches inside documents: the words "rye sourdough" are found in Word, text, PDF and e-book files](docs/pictures/inside.png)
+
+## Compared with Everything
+
+Both with their default settings, on the same laptop and the same two drives, with 1.23 million files and folders. The better number is bold.
+
+| | FindR 0.1.0 | Everything 1.5.0.1416b |
+|---|---|---|
+| Memory, window hidden | **87 MB** | 129 MB |
+| Index saved on the disk | **none** | 44 MB |
+| Program file | **1.6 MB** | 5.0 MB |
+| First start, until all names are there | **1.3 s** | 2.2 to 2.8 s |
+| Every later start | 1.3 s | **0.3 s** |
+
+Time for a search, for the same results in both:
+
+| Search | Results | FindR | Everything |
+|---|---|---|---|
+| `report` | 4,601 | **2.5 ms** | 17 ms |
+| `windows system` | 46,906 | **4.4 ms** | 19 ms |
+| `*.pdf` | 723 | **1.1 ms** | 1.7 ms |
+| `ext:jpg;png` | 53,876 | 4.2 ms | **1.5 ms** |
+| `a` | 1,193,699 | 7.0 ms | **5.8 ms** |
+| `a b c d e` | 1,021,149 | **25 ms** | 30 ms |
+| `zzzqqqxxx` | 0 | **1.5 ms** | 18 ms |
+
+FindR also finds what lies in a folder with a matching name. Everything does that only when asked, so its plain words were searched with `path:`. Without it, Everything finds less and is faster: `report` gives 1,586 results in 5.5 ms.
+
+In daily use both are quick enough that you won't feel a difference in speed. Everything also has much that FindR leaves out on purpose, such as tabs, bookmarks and a server for other devices.
+
+<details>
+<summary>How this was measured</summary>
+
+On 2 January 2027, on a laptop with a Snapdragon X and Windows 11, with the ARM64 versions of both programs. Each search ran 30 times, sorted by name, and the table shows the middle value. FindR was timed inside the program. Everything was timed from outside, which adds about 0.02 ms for the way there and back, and the time to hand over the first 100 results. Memory is the private memory of the app. The service of each program takes about 3 MB more. `check read` in this repository repeats the FindR part.
+
+</details>
 
 ## Install
 

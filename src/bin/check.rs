@@ -75,15 +75,23 @@ fn read() {
     {
         let q = Query::parse(text);
         let mut n = 0;
-        let mut times: Vec<f64> = (0..50)
-            .map(|_| {
-                let t = Instant::now();
-                n = s.find(&q, Sort::Date).len();
-                t.elapsed().as_secs_f64() * 1e3
-            })
-            .collect();
-        times.sort_by(f64::total_cmp);
-        println!("{text:<20}{n:>9} results {:>7.2} ms, worst {:.2}", times[25], times[49]);
+        let mut time = |sort: Sort| {
+            s.find(&q, sort);
+            let mut times: Vec<f64> = (0..30)
+                .map(|_| {
+                    let t = Instant::now();
+                    n = s.find(&q, sort).len();
+                    t.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            times.sort_by(f64::total_cmp);
+            (times[times.len() / 2], times[times.len() - 1])
+        };
+        let (name, date) = (time(Sort::Name), time(Sort::Date));
+        println!(
+            "{text:20} {n:>8} results  by name {:6.2} ms, worst {:6.2}  by date {:6.2} ms, worst {:6.2}",
+            name.0, name.1, date.0, date.1
+        );
     }
     println!("process after searching {:.1} MB", sys::memory().0 as f64 / 1e6);
 }
