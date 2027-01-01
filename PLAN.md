@@ -134,7 +134,8 @@ as service (LocalSystem)            as app (normal user)
   names. Parents are file record numbers, so renaming or moving a folder changes one entry. Sort orders are made when first used.
 - **Search.** NEON scan over the name block, split over the cores. Upper and lower case
   match for all letters. Accents and separators are ignored, see "Loose matching". Path matching marks matching folders
-  first, then everything under them.
+  first, then everything under them. One word must be in the name itself. Without that rule, `photo` gave 12,246 names on
+  the test laptop and only 646 had the word, and among the 20 newest it was one.
 
 Hard parts to test: files with several names (hard links), file records split in parts, changes that arrive during the first
 read, and a journal that has wrapped after a long time off (then read the volume again).

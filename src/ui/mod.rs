@@ -529,7 +529,9 @@ impl App {
     /// `again`: the same words, because files have changed. Then the selection and the place in the list stay.
     fn search(&self, again: bool) {
         let t = Instant::now();
-        let q = Query::parse(&self.typed());
+        let mut q = Query::parse(&self.typed());
+        // with a text to look for in the files, these words say where to look
+        q.anywhere |= self.inside.text().is_some();
         if again && self.inside.on(&q) {
             // what was found inside stays; only what is gone goes
             return self.show_found();

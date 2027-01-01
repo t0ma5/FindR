@@ -2,7 +2,8 @@
 //!
 //! Space = both, `|` = either (binds tighter), `!` = not, "..." = these words in this order, `*` and `?` = the whole
 //! name, `a\b` = across folders, `ext:` `file:` `folder:` `size:` `dm:`, `a near:6 b` = at most 6 words apart, `case:`
-//! and `accents:` in front of a word = exact. A plain word also matches through the folders above an item.
+//! and `accents:` in front of a word = exact. A plain word also matches through the folders above an item, but one of
+//! the words must be in its own name: else a word like "photo" finds all that lies in any folder with photos.
 //! Words about what is in a file (`artist:` and others) only narrow by kind here; `meta` holds the rest.
 
 use crate::index::{simplify, to_utf16, Bits, Index, Names};
@@ -232,6 +233,8 @@ struct Atom {
 pub struct Query {
     groups: Vec<Vec<Atom>>,
     pub meta: Vec<MetaTest>,
+    /// The words may all be in the folders above: for a search in files, where they say where to look.
+    pub anywhere: bool,
 }
 
 fn plain(s: &str) -> Vec<u8> {
@@ -419,6 +422,7 @@ impl Query {
         if !group.is_empty() {
             q.close(&mut group, &mut apart);
         }
+        q.anywhere = !q.meta.is_empty();
         q
     }
 
@@ -488,7 +492,14 @@ impl Query {
 
     /// The same rules for one thing that is in no index, such as a file in an archive.
     pub fn fits(&self, it: &Item) -> bool {
-        self.groups.iter().all(|g| g.iter().any(|a| a.fits(it)))
+        self.groups.iter().all(|g| g.iter().any(|a| a.fits(it))) && (self.anywhere || self.named(it))
+    }
+
+    /// One of the words is in its own name. Words that it doesn't need, because of the other side of a `|`, don't count.
+    fn named(&self, it: &Item) -> bool {
+        let mut with_words = self.groups.iter().filter(|g| g.iter().any(Atom::is_word));
+        self.groups.iter().flatten().any(|a| a.is_own(it))
+            || with_words.all(|g| g.iter().any(|a| !a.is_word() && a.fits(it)))
     }
 }
 
@@ -512,24 +523,36 @@ impl Item {
 }
 
 impl Atom {
+    /// A word to look for, and not a drive: "c:" says where.
+    fn is_word(&self) -> bool {
+        match &self.what {
+            Pattern::Word(w) => !self.not && !matches!(w[..], [b'a'..=b'z', b':']),
+            Pattern::Exact { .. } => !self.not,
+            _ => false,
+        }
+    }
+
+    /// It fits the name of the thing itself, not only a folder above it. Kinds, sizes and dates say nothing about that.
+    fn is_own(&self, it: &Item) -> bool {
+        let own = || Item { names: it.names[..1].to_vec(), raw: it.raw[..1].to_vec(), ..*it };
+        match &self.what {
+            Pattern::Word(_) | Pattern::Exact { .. } => self.is_word() && self.fits(&own()),
+            Pattern::Glob(..) | Pattern::Near(_) => !self.not && self.fits(it),
+            Pattern::Path(p) => {
+                let last = p.last().unwrap();
+                !self.not && !last.is_empty() && path_ends(&it.names, p)
+            }
+            _ => false,
+        }
+    }
+
     fn fits(&self, it: &Item) -> bool {
         let inside = |name: &[u8], w: &[u8]| (0..=name.len()).any(|o| starts(&name[o..], w));
         let yes = match &self.what {
             Pattern::Word(w) => it.names.iter().any(|n| inside(n, w)),
             Pattern::Glob(p, _) => glob(p, &it.names[0]),
             Pattern::Ext(l) => !it.dir && l.iter().any(|e| ends(&it.names[0], &[b".", &e[..]].concat())),
-            Pattern::Path(p) => (0..it.names.len()).any(|s| {
-                p.iter().rev().enumerate().all(|(k, part)| {
-                    let Some(n) = it.names.get(s + k) else { return k == p.len() - 1 && part.is_empty() };
-                    if k == 0 {
-                        starts(n, part)
-                    } else if k == p.len() - 1 {
-                        ends(n, part)
-                    } else {
-                        same_all(part, n)
-                    }
-                })
-            }),
+            Pattern::Path(p) => (0..it.names.len()).any(|s| path_ends(&it.names[s..], p)),
             Pattern::Files => !it.dir,
             Pattern::Folders => it.dir,
             Pattern::Size(from, to) => !it.dir && (*from..*to).contains(&it.size),
@@ -539,6 +562,20 @@ impl Atom {
         };
         yes != self.not
     }
+}
+
+/// `names`: the thing itself first, then what it lies in. `parts`: what stands between the backslashes.
+fn path_ends(names: &[Vec<u8>], parts: &[Vec<u8>]) -> bool {
+    parts.iter().rev().enumerate().all(|(k, part)| {
+        let Some(n) = names.get(k) else { return k == parts.len() - 1 && part.is_empty() };
+        if k == 0 {
+            starts(n, part)
+        } else if k == parts.len() - 1 {
+            ends(n, part)
+        } else {
+            same_all(part, n)
+        }
+    })
 }
 
 /// Looks for the words of a query in a text that comes in pieces.
@@ -711,15 +748,33 @@ fn invert(b: &mut Bits) {
     b.0.iter_mut().for_each(|w| *w = !*w);
 }
 
-fn find(x: &Index, pool: &mut Pool, a: &Atom) -> Bits {
+/// `own`: gets what fits by its own name, see `Atom::is_own`. None when nobody asks.
+/// `deep`: words also bring what lies in a folder with that name.
+fn find(x: &Index, pool: &mut Pool, a: &Atom, own: Option<&mut Bits>, deep: bool) -> Bits {
     let all = &|_| true;
+    let note = |s: &Bits| {
+        if let Some(own) = own {
+            join(own, s);
+        }
+    };
     let mut set = match &a.what {
         Pattern::Word(w) => {
             let mut s = by_name(x, pool, w, all);
-            with_contents(x, pool, &mut s);
+            if a.is_word() {
+                note(&s);
+            }
+            if deep || !a.is_word() {
+                with_contents(x, pool, &mut s);
+            }
             s
         }
-        Pattern::Glob(pat, part) => by_name(x, pool, part, &|i| glob(pat, x.search_name(i))),
+        Pattern::Glob(pat, part) => {
+            let s = by_name(x, pool, part, &|i| glob(pat, x.search_name(i)));
+            if !a.not {
+                note(&s);
+            }
+            s
+        }
         // many endings, as "kind:picture" has: one pass over the names that tries each, not a pass for each
         Pattern::Ext(list) if list.len() > 1 => {
             let wants: Vec<Vec<u8>> = list.iter().map(|e: &Vec<u8>| [b".", &e[..]].concat()).collect();
@@ -755,16 +810,30 @@ fn find(x: &Index, pool: &mut Pool, a: &Atom) -> Bits {
                 }
                 true
             });
+            if !a.not && !last.is_empty() {
+                note(&s);
+            }
             with_contents(x, pool, &mut s);
             s
         }
         Pattern::Size(from, to) => by_test(x, pool, &|i| !x.is_dir(i) && (*from..*to).contains(&x.size(i))),
         Pattern::Date(from, to) => by_test(x, pool, &|i| (*from..*to).contains(&(x.mtime[i] as u64))),
-        Pattern::Near(words) => by_name(x, pool, &words[0].0, &|i| near(words, x.search_name(i))),
+        Pattern::Near(words) => {
+            let s = by_name(x, pool, &words[0].0, &|i| near(words, x.search_name(i)));
+            if !a.not {
+                note(&s);
+            }
+            s
+        }
         Pattern::Exact { loose, want, case, accents } => {
             let mut s =
                 by_name(x, pool, loose, &|i| has(&exact(&to_utf16(x.names.get(i)), *case, *accents), want));
-            with_contents(x, pool, &mut s);
+            if a.is_word() {
+                note(&s);
+            }
+            if deep || !a.is_word() {
+                with_contents(x, pool, &mut s);
+            }
             s
         }
         Pattern::Files => {
@@ -786,25 +855,55 @@ fn find(x: &Index, pool: &mut Pool, a: &Atom) -> Bits {
 }
 
 
+fn join(a: &mut Bits, b: &Bits) {
+    a.0.iter_mut().zip(&b.0).for_each(|(a, b)| *a |= b);
+}
+
+fn cut(a: &mut Bits, b: &Bits) {
+    a.0.iter_mut().zip(&b.0).for_each(|(a, b)| *a &= b);
+}
+
 /// None when nothing was typed: an empty search shows nothing. `x` must be refreshed.
 pub fn search(x: &Index, pool: &mut Pool, q: &Query) -> Option<Bits> {
     let mut all: Option<Bits> = None;
+    // the same as `Query::named`, for all names at once
+    let asks = !q.anywhere && q.groups.iter().flatten().any(Atom::is_word);
+    let mut own = Bits::new(if asks { x.len() } else { 0 });
+    // without a second group each word would have to be in the name anyway
+    let deep = q.anywhere || q.groups.len() > 1;
+    // what needs none of the words. None: nothing looked at yet
+    let mut without: Option<Bits> = None;
     for g in &q.groups {
+        let words = asks && g.iter().any(Atom::is_word);
         let mut any: Option<Bits> = None;
+        let mut others = Bits::new(if words { x.len() } else { 0 });
         for a in g {
-            let s = find(x, pool, a);
+            let s = find(x, pool, a, asks.then_some(&mut own), deep);
+            if words && !a.is_word() {
+                join(&mut others, &s);
+            }
             match &mut any {
-                Some(t) => t.0.iter_mut().zip(&s.0).for_each(|(a, b)| *a |= b),
+                Some(t) => join(t, &s),
                 None => any = Some(s),
+            }
+        }
+        if words {
+            match &mut without {
+                Some(t) => cut(t, &others),
+                None => without = Some(others),
             }
         }
         let any = any?;
         match &mut all {
-            Some(t) => t.0.iter_mut().zip(&any.0).for_each(|(a, b)| *a &= b),
+            Some(t) => cut(t, &any),
             None => all = Some(any),
         }
     }
     let mut all = all?;
+    if let Some(w) = without {
+        join(&mut own, &w);
+        cut(&mut all, &own);
+    }
     for (w, b) in all.0.iter_mut().enumerate() {
         *b &= x.visible.0.get(w).copied().unwrap_or(0);
     }
@@ -882,14 +981,18 @@ mod tests {
                 "report\\img", "c:\\re", "\\lib", "lib\\", "!e", "zzzz", "c:", "img_1", "a|b|c|zz", "*", "?",
                 "xreportcutecatcafephotoimgindexmodule", "case:CAT", "case:cat", "accents:cafe", "accents:CAFÉ",
                 "case:accents:\"Cute Cat\"", "size:>1kb", "!size:<1gb", "dm:<2020", "cute near:3 cat", "cat near:1 photo",
+                "lib cat", "lib *.pdf", "lib ext:jpg", "lib|ext:jpg cat", "cat|!lib", "c: cat", "!lib cat", "lib\\ cat",
+                "report\\img lib", "lib cute near:3 cat", "case:lib cat", "lib *", "lib|cat photo|ext:pdf",
                 "ext:jpg", "ext:txt;json;rs;Pdf", "kind:picture", "!kind:document", "kind:music report",
             ] {
-                let q = Query::parse(text);
-                let got = search(&x, &mut pool, &q).unwrap();
-                for i in 0..x.len() {
-                    let want = x.visible.has(i) && slow(&x, &q, i);
-                    let name = String::from_utf8_lossy(&x.path(i)).into_owned();
-                    assert_eq!(got.has(i), want, "{text:?} on {name}");
+                for anywhere in [false, true] {
+                    let q = Query { anywhere, ..Query::parse(text) };
+                    let got = search(&x, &mut pool, &q).unwrap();
+                    for i in 0..x.len() {
+                        let want = x.visible.has(i) && slow(&x, &q, i);
+                        let name = String::from_utf8_lossy(&x.path(i)).into_owned();
+                        assert_eq!(got.has(i), want, "{text:?} {anywhere} on {name}");
+                    }
                 }
             }
         }
@@ -942,6 +1045,23 @@ mod tests {
         assert!(yes("case: Cat near:1 Dog", "Cat Dog") && !yes("case: Cat near:1 Dog", "Cat x Dog"));
         assert!(!yes("case: Cat near:1 Dog", "cat Dog") && yes("case: size:5mb ext:JPG", "x.jpg"));
         assert!(yes("kind:pictures", "x.JPG") && !yes("kind:music", "x.jpg"));
+    }
+
+    #[test]
+    fn one_word_in_the_name_itself() {
+        let yes = |q: &str, path: &str| Query::parse(q).fits(&Item::new(path, false, 0, 0));
+        let photo = "C:\\Lisbon trip\\IMG_1.jpg";
+        assert!(!yes("lisbon", photo) && !yes("case:Lisbon", photo) && yes("lisbon", "C:\\Lisbon trip"));
+        assert!(yes("lisbon img", photo) && yes("img lisbon", photo) && yes("lisbon *.jpg", photo));
+        // choosing a kind never brings more
+        assert!(!yes("lisbon kind:picture", photo) && !yes("lisbon ext:jpg", photo) && !yes("lisbon file:", photo));
+        // a backslash, or a drive, says where to look
+        assert!(yes("trip\\", photo) && yes("trip\\ kind:picture", photo) && yes("c:", photo) && yes("c: img", photo));
+        assert!(yes("trip\\img", photo) && yes("trip\\ img", photo) && !yes("c: lisbon", photo));
+        assert!(yes("lisbon|ext:jpg", photo) && yes("!paris", photo) && !yes("lisbon !paris", photo));
+        // a search in files looks in the folder
+        assert!(Query { anywhere: true, ..Query::parse("lisbon") }.fits(&Item::new(photo, false, 0, 0)));
+        assert!(yes("lisbon camera:x", photo));
     }
 
     #[test]

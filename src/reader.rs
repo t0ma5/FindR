@@ -213,7 +213,10 @@ pub fn serve() {
             w.files.clear();
             let words = Query::parse_text(&text);
             let in_text = !words.is_empty();
-            w.now = Some(Arc::new(Now { id, main: Query::parse(&main), text: words, in_text }));
+            let mut main = Query::parse(&main);
+            // as in the window: with a text to look for, the other words say where
+            main.anywhere |= in_text;
+            w.now = Some(Arc::new(Now { id, main, text: words, in_text }));
         } else if kind == FILES && shared.job.load(Ordering::Relaxed) == id {
             while let (Some(n), Some(path)) = (c.number(), c.text()) {
                 w.files.push_back((n, path));

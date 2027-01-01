@@ -71,7 +71,7 @@ impl Inside {
         self.state.get().runs
     }
 
-    fn text(&self) -> Option<String> {
+    pub fn text(&self) -> Option<String> {
         let t = if self.documents.get() { text_of(self.field.get()) } else { String::new() };
         (!Query::parse_text(&t).is_empty()).then_some(t)
     }

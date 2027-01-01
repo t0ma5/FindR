@@ -29,26 +29,26 @@ Both with their default settings, on the same laptop and the same two drives, wi
 | First start, until all names are there | **1.3 s** | 2.2 to 2.8 s |
 | Every later start | 1.3 s | **0.3 s** |
 
-Time for a search, for the same results in both:
+Time for a search. Both find the same, give or take one file that changed meanwhile:
 
-| Search | Results | FindR | Everything |
-|---|---|---|---|
-| `report` | 4,601 | **2.5 ms** | 17 ms |
-| `windows system` | 46,906 | **4.4 ms** | 19 ms |
-| `*.pdf` | 723 | **1.1 ms** | 1.7 ms |
-| `ext:jpg;png` | 53,876 | 4.2 ms | **1.5 ms** |
-| `a` | 1,193,699 | 7.0 ms | **5.8 ms** |
-| `a b c d e` | 1,021,149 | **25 ms** | 30 ms |
-| `zzzqqqxxx` | 0 | **1.5 ms** | 18 ms |
+| Search | Results | FindR, by name | Everything, by name | FindR, by date | Everything, by date |
+|---|---|---|---|---|---|
+| `report` | 1,586 | **1.5 ms** | 5.7 ms | **1.4 ms** | 14 ms |
+| `re` | 210,879 | **1.9 ms** | 5.7 ms | **2.1 ms** | 15 ms |
+| `a` | 825,166 | 4.2 ms | **4.0 ms** | **4.3 ms** | 12 ms |
+| `zzzqqqxxx` | 0 | **1.0 ms** | 4.5 ms | **1.1 ms** | 11 ms |
+| `*.pdf` | 723 | **1.2 ms** | 1.6 ms | **1.1 ms** | 3.7 ms |
+| `ext:jpg;png` | 53,920 | 4.0 ms | **1.6 ms** | **4.0 ms** | 4.1 ms |
+| `*e*` | 930,550 | 12 ms | **3.5 ms** | 13 ms | **11 ms** |
 
-FindR also finds what lies in a folder with a matching name. Everything does that only when asked, so its plain words were searched with `path:`. Without it, Everything finds less and is faster: `report` gives 1,586 results in 5.5 ms.
+FindR sorts by date at first, Everything by name. With several words the two differ: in FindR all but one may be in the names of folders, in Everything all must be in the name itself, unless you ask for more with `path:`.
 
 In daily use both are quick enough that you won't feel a difference in speed. Everything also has much that FindR leaves out on purpose, such as tabs, bookmarks and a server for other devices.
 
 <details>
 <summary>How this was measured</summary>
 
-On 2 January 2027, on a laptop with a Snapdragon X and Windows 11, with the ARM64 versions of both programs. Each search ran 30 times, sorted by name, and the table shows the middle value. FindR was timed inside the program. Everything was timed from outside, which adds about 0.02 ms for the way there and back, and the time to hand over the first 100 results. Memory is the private memory of the app. The service of each program takes about 3 MB more. `check read` in this repository repeats the FindR part.
+On 2 January 2027, on a laptop with a Snapdragon X and Windows 11, with the ARM64 versions of both programs. Each search ran 30 times, and the table shows the middle value. FindR was timed inside the program. Everything was timed from outside, which adds about 0.02 ms for the way there and back, and the time to hand over the first 100 results. Memory is the private memory of the app. The service of each program takes about 3 MB more. `check read` in this repository repeats the FindR part.
 
 </details>
 
@@ -114,7 +114,7 @@ Nobody has to remember these. The menus Kind, Date, Size and Match, below the se
 
 `size:` is for files only. The size of a folder is that of all files FindR knows in it, without what is left out.
 
-A plain word also matches the folders above a file. Capital letters and accents make no difference: `cafe` finds `Cafés`.
+With several words, one must be in the name itself, and the others may be in the names of the folders above: `lisbon menu` finds `menu.pdf` in the folder `Lisbon trip`. For everything in a folder, end its name with a backslash: `lisbon trip` finds the folder itself, `trip\` finds what is in it. Capital letters and accents make no difference: `cafe` finds `Cafés`.
 
 ## Looking inside files
 
