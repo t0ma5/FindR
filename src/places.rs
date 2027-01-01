@@ -282,6 +282,8 @@ pub fn read_list(file: &str, text: &str) -> io::Result<Vec<Index>> {
     struct Root {
         tree: Tree,
         known: HashMap<String, u32>,
+        /// Sizes the list gives for folders, by record.
+        given: HashMap<u32, u64>,
     }
     let mut roots: Vec<(String, Root)> = Vec::new();
     for row in &rows[1..] {
@@ -292,7 +294,7 @@ pub fn read_list(file: &str, text: &str) -> io::Result<Vec<Index>> {
         let r = match roots.iter().position(|r| r.0.eq_ignore_ascii_case(root)) {
             Some(i) => i,
             None => {
-                roots.push((root.to_string(), Root { tree: Tree::new(), known: HashMap::new() }));
+                roots.push((root.to_string(), Root { tree: Tree::new(), known: HashMap::new(), given: HashMap::new() }));
                 roots.len() - 1
             }
         };
@@ -304,6 +306,7 @@ pub fn read_list(file: &str, text: &str) -> io::Result<Vec<Index>> {
         let dir = number(attributes) & 0x10 != 0;
         let Some((last, above)) = parts.split_last() else {
             r.tree.0.mtime[ROOT as usize] = mtime;
+            r.given.insert(ROOT, number(size));
             continue;
         };
         // folders that the list doesn't name itself, or names only later
@@ -325,11 +328,13 @@ pub fn read_list(file: &str, text: &str) -> io::Result<Vec<Index>> {
         so_far.push_str(&last.to_lowercase());
         if let Some(&rec) = r.known.get(&so_far) {
             r.tree.0.mtime[rec as usize] = mtime;
+            r.given.insert(rec, number(size));
             continue;
         }
         let rec = r.tree.add(at, &Entry { name: last.as_bytes().into(), dir, size: number(size), mtime });
         if dir {
             r.known.insert(so_far, rec);
+            r.given.insert(rec, number(size));
         }
     }
     Ok(roots
@@ -338,6 +343,8 @@ pub fn read_list(file: &str, text: &str) -> io::Result<Vec<Index>> {
             let mut x = Index::build(r.tree.0, &root, &[]);
             x.source = file.to_string();
             x.offline = true;
+            // the list may hold a folder without all that is in it
+            x.give_sizes(r.given);
             x
         })
         .collect())
@@ -384,7 +391,7 @@ mod tests {
         let text = "\u{FEFF}Filename,Size,Date Modified,Date Created,Attributes\r\n\
             \"E:\\a, b\\x \"\"y\"\".txt\",1234,133444736000000000,,32\r\n\
             \"E:\\a, b\",,133444736000000000,,16\r\n\
-            E:\\Empty,,,,16\r\n\
+            E:\\Empty,700,,,16\r\n\
             \"F:\\ä.bin\",5000000000,,,\r\n";
         let x = read_list("l.efu", text).unwrap();
         assert_eq!(paths(&x[0]), ["E:", "E:\\Empty", "E:\\a, b", "E:\\a, b\\x \"y\".txt"]);
@@ -393,6 +400,9 @@ mod tests {
         assert_eq!((x[0].size(file), x[0].mtime[file]), (1234, 1_700_000_000));
         let dir = (0..x[0].len()).find(|&i| x[0].names.get(i) == b"a, b").unwrap();
         assert!(x[0].is_dir(dir) && x[0].mtime[dir] == 1_700_000_000);
+        // a folder has what the list says or what its files add up to, whichever is more; nothing counts twice above
+        let size = |name: &str| x[0].size((0..x[0].len()).find(|&i: &usize| x[0].names.get(i) == name.as_bytes()).unwrap());
+        assert_eq!((size("a, b"), size("Empty"), size("E:")), (1234, 700, 1934));
         assert!(x[1].size(1) == 5_000_000_000 && x[1].offline);
         assert!(read_list("l.efu", "hello").is_err());
     }
