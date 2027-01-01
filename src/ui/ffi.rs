@@ -366,5 +366,5 @@ extern "system" {
 
 #[link(name = "ole32", kind = "raw-dylib")]
 extern "system" {
-    pub fn CoInitializeEx(r: *const c_void, kind: u32) -> i32;
+    pub fn OleInitialize(r: *const c_void) -> i32;
 }

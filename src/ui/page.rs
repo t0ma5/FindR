@@ -3,6 +3,7 @@
 use super::pick::For;
 use super::*;
 use findr_core::client::{watch, Place};
+use findr_core::index::is_name;
 use findr_core::settings::Settings;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -256,7 +257,7 @@ impl App {
 
         add(t::LEFT_OUT, "", Act::Nothing, None);
         for (i, p) in s.exclude.iter().enumerate() {
-            add(p, "", Act::RemoveExclude(i), None);
+            add(p, if is_name(p) { t::EVERYWHERE } else { "" }, Act::RemoveExclude(i), None);
         }
         add(t::ADD_EXCLUDE, t::ADD_EXCLUDE_NOTE, Act::AddExclude, None);
 

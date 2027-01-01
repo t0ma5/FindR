@@ -34,12 +34,12 @@ impl App {
         }
     }
 
-    pub fn remember(&self, id: Id) {
+    /// Its place is looked up when the window opens the next time.
+    pub fn remember(&self, path: Vec<u8>) {
         if !self.settings.borrow().remember {
             return;
         }
-        let id = self.outside(id);
-        let Ok(path) = String::from_utf8(self.store.borrow().path(id)) else { return };
+        let Ok(path) = String::from_utf8(path) else { return };
         // another window may have written something since
         let mut list = opened::load();
         opened::add(&mut list, path);
@@ -47,8 +47,7 @@ impl App {
         let _ = opened::save(&list);
         let old = self.opened.list.take();
         let known = |p: &String| old.iter().find(|o| o.0 == *p).and_then(|o| o.1);
-        let mut new: Vec<(String, Option<Id>)> = list.into_iter().map(|p| (known(&p), p)).map(|(i, p)| (p, i)).collect();
-        new[0].1 = Some(id);
+        let new = list.into_iter().map(|p| (known(&p), p)).map(|(i, p)| (p, i)).collect();
         *self.opened.list.borrow_mut() = new;
     }
 

@@ -120,6 +120,10 @@ pub struct Index {
     excluded: Bits,
     /// The ones among them that the user named.
     named: Vec<u32>,
+    /// Folders with these names are left out wherever they lie. In small letters.
+    skip: Vec<String>,
+    /// The sizes of folders don't fit the files in them any more.
+    sums_old: bool,
     /// A folder came out of an excluded one: what is in it is not known.
     pub read_again: bool,
 }
@@ -174,6 +178,19 @@ pub fn to_utf16(name: &[u8]) -> Vec<u16> {
     out
 }
 
+/// An entry of the left out folders that stands for each folder with this name, and not for one path.
+pub fn is_name(entry: &str) -> bool {
+    !entry.contains(['\\', '/', ':'])
+}
+
+/// `small`: in small letters.
+pub fn is_one_of(name: &[u8], small: &[String]) -> bool {
+    !small.is_empty() && {
+        let name = String::from_utf8_lossy(name).to_lowercase();
+        small.contains(&name)
+    }
+}
+
 impl Index {
     fn empty(drive: &str, records: usize, n: usize, bytes: usize) -> Index {
         Index {
@@ -198,11 +215,14 @@ impl Index {
             stale: true,
             excluded: Bits::default(),
             named: Vec::new(),
+            skip: Vec::new(),
+            sums_old: true,
             read_again: false,
         }
     }
 
-    /// `exclude` holds full folder paths; they are left out with all they contain.
+    /// `exclude` holds full folder paths, and names of folders that are left out wherever they lie. Both with all they
+    /// contain.
     pub fn build(raw: RawVolume, drive: &str, exclude: &[String]) -> Index {
         let records = raw.flags.len();
         let text_of = |n: &crate::ntfs::RawName| &raw.text[n.off as usize..n.off as usize + n.len as usize];
@@ -216,7 +236,8 @@ impl Index {
             .filter_map(|p| p.trim_end_matches('\\').split_once('\\'))
             .filter(|(d, _)| d.eq_ignore_ascii_case(drive))
             .collect();
-        if !here.is_empty() {
+        let skip: Vec<String> = exclude.iter().filter(|p| is_name(p)).map(|p| p.to_lowercase()).collect();
+        if !here.is_empty() || !skip.is_empty() {
             let mut up = vec![NONE; records];
             let mut dirs = Vec::new();
             for n in raw.names.iter().filter(|n| wanted(n.rec) && flags(n.rec) & DIR != 0 && n.rec != ROOT) {
@@ -235,6 +256,10 @@ impl Index {
                     excluded.add(r as usize);
                     named.push(r);
                 }
+            }
+            if !skip.is_empty() {
+                let hit = dirs.iter().filter(|n| is_one_of(text_of(n), &skip));
+                hit.for_each(|n| excluded.add(n.rec as usize));
             }
             for n in &dirs {
                 let mut way = vec![n.rec as usize];
@@ -262,13 +287,15 @@ impl Index {
         let mut x = Index::empty(drive, records, order.len(), bytes);
         x.excluded = excluded;
         x.named = named;
+        x.skip = skip;
         let mut tmp = (Vec::new(), Vec::new());
         for &i in &order {
             let n = &raw.names[i as usize];
             let r = n.rec as usize;
-            x.append(n.rec, n.parent, text_of(n), raw.flags[r] & DIR != 0, raw.size[r], raw.mtime[r], &mut tmp);
+            x.append(n.rec, n.parent, text_of(n), raw.flags[r] & DIR != 0, if raw.flags[r] & DIR != 0 { 0 } else { raw.size[r] }, raw.mtime[r], &mut tmp);
         }
         x.refresh();
+        x.add_up(&mut Vec::new());
         x
     }
 
@@ -286,7 +313,7 @@ impl Index {
         }
         push(&mut self.parent, parent);
         push(&mut self.size, 0);
-        self.set_size(slot, if dir { 0 } else { size });
+        self.set_size(slot, size);
         push(&mut self.mtime, mtime);
         push(&mut self.rec, rec);
         if rec as usize >= self.by_rec.len() {
@@ -310,6 +337,9 @@ impl Index {
             self.big.insert(slot, size);
             BIG
         } else {
+            if self.size[slot as usize] == BIG {
+                self.big.remove(&slot);
+            }
             size as u32
         };
     }
@@ -340,7 +370,7 @@ impl Index {
             return;
         }
         let was_excluded = self.excluded.has(rec as usize);
-        let keep: Vec<_> = s.names.iter().filter(|(p, _)| !self.excluded.has(*p as usize)).collect();
+        let keep: Vec<_> = s.names.iter().filter(|(p, n)| !self.excluded.has(*p as usize) && !(s.dir && is_one_of(n, &self.skip))).collect();
         if s.names.is_empty() || !s.dir {
             self.excluded.remove(rec as usize);
         } else if keep.is_empty() {
@@ -356,9 +386,11 @@ impl Index {
             && self.dirs.has(old.start) == s.dir
             && old.clone().zip(&keep).all(|(i, (p, n))| self.parent[i] == *p && self.names.get(i) == &n[..]);
         if same {
-            let size = if s.dir { 0 } else { s.size };
             for i in old {
+                // that of a folder is added up from the files in it
+                let size = if s.dir { self.size(i) } else { s.size };
                 if self.size(i) != size || self.mtime[i] != s.mtime {
+                    self.sums_old |= self.size(i) != size;
                     self.set_size(i as u32, size);
                     self.mtime[i] = s.mtime;
                     touched.push(i as u32);
@@ -366,6 +398,9 @@ impl Index {
             }
             return;
         }
+        self.sums_old = true;
+        // a folder with a new name or place: what it holds came along
+        let size = if !s.dir { s.size } else if old.is_empty() { 0 } else { self.size(old.start) };
         if !old.is_empty() {
             self.stale |= self.dirs.has(old.start);
             self.by_rec[rec as usize] = NONE;
@@ -378,7 +413,7 @@ impl Index {
         let mut tmp = (Vec::new(), Vec::new());
         for (p, n) in keep {
             touched.push(self.len() as u32);
-            self.append(rec, *p, n, s.dir, s.size, s.mtime, &mut tmp);
+            self.append(rec, *p, n, s.dir, size, s.mtime, &mut tmp);
         }
     }
 
@@ -493,6 +528,65 @@ impl Index {
         true
     }
 
+    /// The folders have changed sizes since `add_up`.
+    pub fn sums_are_old(&self) -> bool {
+        self.sums_old
+    }
+
+    /// Gives each folder the size of all files in it, also deeper ones. The folder order must be up to date. Folders
+    /// whose size changed go to `touched`.
+    pub fn add_up(&mut self, touched: &mut Vec<u32>) {
+        self.sums_old = false;
+        // by record number, as the parents are; the meeting points below can make them less than nothing for a while
+        let mut sums = vec![0u64; self.by_rec.len()];
+        let add = |sums: &mut Vec<u64>, at: u32, n: u64| sums[at as usize] = sums[at as usize].wrapping_add(n);
+        // folders above the file `of`, for a file with several names
+        let (mut seen, mut of): (Vec<u32>, u32) = (Vec::new(), NONE);
+        for i in 0..self.len() {
+            if self.dirs.has(i) || !self.visible.has(i) {
+                continue;
+            }
+            let size = self.size(i);
+            add(&mut sums, self.parent[i], size);
+            // A file with several names lies in several folders, but counts only once in a folder above them all: there,
+            // where its ways up meet, it is taken away once.
+            let rec = self.rec[i];
+            let several = i > 0 && self.rec[i - 1] == rec || self.rec.get(i + 1) == Some(&rec);
+            if !several {
+                continue;
+            }
+            if of != rec {
+                of = rec;
+                seen.clear();
+            }
+            let mut at = self.parent[i];
+            loop {
+                if seen.contains(&at) {
+                    add(&mut sums, at, size.wrapping_neg());
+                    break;
+                }
+                seen.push(at);
+                let up = self.parent[self.by_rec[at as usize] as usize];
+                if at == ROOT || up == at {
+                    break;
+                }
+                at = up;
+            }
+        }
+        for k in (0..self.dir_order.len()).rev() {
+            let slot = self.dir_order[k];
+            let rec = self.rec[slot as usize];
+            let sum = sums[rec as usize];
+            if rec != ROOT {
+                add(&mut sums, self.parent[slot as usize], sum);
+            }
+            if self.size(slot as usize) != sum {
+                self.set_size(slot, sum);
+                touched.push(slot);
+            }
+        }
+    }
+
     /// Worth it when a good part of the slots is dead.
     pub fn wants_compact(&self) -> bool {
         self.dead_count > 20_000.max(self.len() / 8)
@@ -510,6 +604,8 @@ impl Index {
         }
         x.excluded = std::mem::take(&mut self.excluded);
         x.named = std::mem::take(&mut self.named);
+        x.skip = std::mem::take(&mut self.skip);
+        x.sums_old = self.sums_old;
         x.read_again = self.read_again;
         x.source = std::mem::take(&mut self.source);
         x.offline = self.offline;
@@ -745,6 +841,82 @@ mod tests {
     }
 
     #[test]
+    fn leaves_out_names_everywhere() {
+        let raw = fake::volume(&[
+            it(30, 5, "app", true),
+            it(31, 30, "Node_Modules", true),
+            it(32, 31, "lib", true),
+            it(33, 32, "a.js", false),
+            it(34, 30, "node_modules", false), // a file with this name stays
+            it(35, 5, "node_modules", true),
+            it(36, 35, "b.js", false),
+        ]);
+        let mut x = Index::build(raw, "C:", &["node_modules".into()]);
+        let want = ["C:", "C:\\app", "C:\\app\\node_modules"];
+        assert_eq!(paths(&x), want);
+        let mut t = Vec::new();
+        // a new one, and what comes into it
+        x.apply(&state(40, true, &[(30, "node_modules")]), &mut t);
+        x.apply(&state(41, true, &[(40, "deep")]), &mut t);
+        x.apply(&state(42, false, &[(41, "c.js")]), &mut t);
+        x.apply(&state(40, true, &[(30, "node_modules")]), &mut t);
+        x.refresh();
+        assert_eq!(paths(&x), want);
+        assert!(!x.read_again);
+        // one that is renamed away takes its contents along
+        let mut y = Index::build(fake::volume(&[it(30, 5, "app", true), it(31, 30, "f", false)]), "C:", &["Skip".into()]);
+        y.apply(&state(30, true, &[(5, "skip")]), &mut t);
+        y.refresh();
+        assert_eq!(paths(&y), ["C:"]);
+        // and one that gets another name has to be read
+        y.apply(&state(30, true, &[(5, "app")]), &mut t);
+        assert!(y.read_again);
+    }
+
+    #[test]
+    fn folders_add_up() {
+        // 30 has three names: twice below A, once below Z
+        let mut x = Index::build(
+            fake::volume(&[
+                it(30, 42, "one", false),
+                it(30, 43, "two", false),
+                it(30, 50, "three", false),
+                it(31, 43, "alone", false),
+                it(32, 5, "top", false),
+                it(41, 5, "A", true),
+                it(42, 41, "B", true),
+                it(43, 41, "C", true),
+                it(50, 5, "Z", true),
+                it(51, 5, "empty", true),
+            ]),
+            "C:",
+            &[],
+        );
+        let sizes = |x: &Index| {
+            let dirs = (0..x.len()).filter(|&i| x.is_dir(i) && x.visible.has(i));
+            let mut v: Vec<_> = dirs.map(|i| (String::from_utf8(x.path(i)).unwrap(), x.size(i) / 1000)).collect();
+            v.sort();
+            v.into_iter().map(|s| s.1).collect::<Vec<_>>()
+        };
+        // C:, A, B, C, Z, empty
+        assert_eq!(sizes(&x), [30 + 31 + 32, 30 + 31, 30, 30 + 31, 30, 0]);
+        let mut t = Vec::new();
+        assert!(!x.sums_are_old());
+        x.apply(&State { rec: 31, ..Default::default() }, &mut t);
+        x.apply(&State { rec: 32, size: 6_000_000_000, mtime: 1, names: vec![(50, b"big".to_vec())], dir: false }, &mut t);
+        assert!(x.sums_are_old());
+        x.refresh();
+        t.clear();
+        x.add_up(&mut t);
+        assert_eq!(sizes(&x), [30 + 6_000_000, 30, 30, 30, 30 + 6_000_000, 0]);
+        assert_eq!(t.len(), 4);
+        x.apply(&State { rec: 32, ..Default::default() }, &mut t);
+        x.refresh();
+        x.add_up(&mut t);
+        assert_eq!(sizes(&x), [30, 30, 30, 30, 30, 0]);
+    }
+
+    #[test]
     fn folder_moves_take_everything_along() {
         let mut x = Index::build(
             fake::volume(&[it(30, 5, "A", true), it(31, 30, "B", true), it(32, 31, "f", false), it(33, 5, "Z", true)]),
@@ -830,6 +1002,7 @@ mod tests {
                 truth.insert(rec, (parent, name, is_dir));
             }
             x.refresh();
+            x.add_up(&mut touched);
             assert_eq!(list(&x), list(&fresh(&truth)), "round {round}");
             if round % 7 == 6 {
                 x.compact();

@@ -267,7 +267,7 @@ impl App {
     fn write_results(&self, path: &str, kind: Kind, ids: &[Id]) -> std::io::Result<()> {
         let mut items = ids.iter().map(|id| {
             let a = self.about(*id);
-            Item { name: a.name, folder: a.folder, size: (!a.dir).then_some(a.size), mtime: a.mtime }
+            Item { name: a.name, folder: a.folder, size: (!a.dir || !id.is_in_archive()).then_some(a.size), mtime: a.mtime }
         });
         let mut s = [0u16; 8];
         const LIST_SEPARATOR: u32 = 0xC;

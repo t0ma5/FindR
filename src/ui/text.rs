@@ -24,6 +24,8 @@ pub const OPEN: &str = "Open";
 pub const SHOW: &str = "Show in folder";
 pub const COPY_PATH: &str = "Copy path";
 pub const COPY: &str = "Copy";
+pub const OPEN_WITH: &str = "Open with";
+pub const PROPERTIES: &str = "Properties";
 pub const RENAME: &str = "Rename";
 pub const DELETE: &str = "Delete";
 pub const SAVE: &str = "Save";
@@ -37,6 +39,7 @@ pub const SAVE_RESULTS: &str = "Save results";
 pub const SETTINGS: &str = "Settings";
 pub const QUIT: &str = "Quit FindR";
 
+pub const DRAG_IN_ARCHIVE: &str = "This is inside an archive, so it can't be dragged out";
 pub const COPIED: &str = "Path copied";
 pub const COPIED_FILES: &str = "Copied";
 pub const GONE: &str = "It is no longer there";
@@ -72,6 +75,12 @@ pub mod pick {
     pub const CHOOSE: &str = "Choose";
     pub const NOT_OPENED: &str = "This folder can't be opened";
     pub const NO_DRIVES: &str = "No other drives are connected. For a network folder type its path, like \\\\server\\folder";
+    pub fn every(name: &str) -> String {
+        format!("All folders named \u{201C}{name}\u{201D}")
+    }
+    pub fn every_note(n: usize) -> String {
+        format!("{} now, and new ones later", if n == 1 { "1 folder".to_string() } else { format!("{} folders", super::number(n)) })
+    }
     pub const HINT: &str = "Enter opens a folder, Ctrl+Enter chooses it";
     pub const HINT_LIST: &str = "Enter chooses a list or opens a folder";
 }
@@ -119,6 +128,7 @@ pub mod settings {
     pub const LEFT_OUT: &str = "Left out";
     pub const ADD_EXCLUDE: &str = "Leave out a folder";
     pub const ADD_EXCLUDE_NOTE: &str = "It is not found, with everything in it. Saves memory, too";
+    pub const EVERYWHERE: &str = "All folders with this name";
     pub const PLACES: &str = "More places";
     pub const ADD_FOLDER: &str = "Add a folder or drive";
     pub const ADD_FOLDER_NOTE: &str = "On USB, network or encrypted drives. Built-in NTFS drives are searched anyway";
@@ -150,6 +160,9 @@ pub mod settings {
 pub fn update(old: Option<&str>, new: &str) -> String {
     let old = old.map_or("Another version is installed".to_string(), |v| format!("Version {v} is installed"));
     format!("{old}, this is version {new}. Windows asks for admin rights. Your settings stay.")
+}
+pub fn drag_fewer(most: usize) -> String {
+    format!("Not more than {} at once. Copy and paste works with more", number(most))
 }
 pub fn names(n: usize) -> String {
     if n == 1 { "1 name".to_string() } else { format!("{} names", number(n)) }

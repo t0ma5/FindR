@@ -11,6 +11,7 @@ mod filters;
 mod inside;
 mod page;
 mod pick;
+mod shell;
 mod text;
 
 use ffi::*;
@@ -749,6 +750,10 @@ impl App {
             self.focus();
             UpdateWindow(w);
             UpdateWindow(self.list.get());
+            // files came and went while nobody looked: the sizes of folders follow in a moment
+            if self.store.borrow().sums_are_old() && !self.refresh.replace(true) {
+                SetTimer(w, TIMER_REFRESH, 50, null());
+            }
         }
         self.took[1].set(t.elapsed().as_micros() as usize);
     }
@@ -889,11 +894,16 @@ impl App {
             0..=32 => self.say(text::NOT_OPENED),
             // later, because the list may be in the middle of a double click
             _ => {
-                self.remember(id);
-                if self.settings.borrow().close {
-                    unsafe { PostMessageW(self.window.get(), 0x10, 0, 0) };
-                }
+                let path = self.store.borrow().path(self.outside(id));
+                self.was_opened(path);
             }
+        }
+    }
+
+    fn was_opened(&self, path: Vec<u8>) {
+        self.remember(path);
+        if self.settings.borrow().close {
+            unsafe { PostMessageW(self.window.get(), 0x10, 0, 0) };
         }
     }
 
@@ -1110,15 +1120,24 @@ impl App {
             }
             p = Point { x: at.left + self.columns(self.list_width())[0].0, y: at.top + r.bottom };
         }
-        let entries = [text::OPEN, text::SHOW, text::COPY_PATH, text::COPY, text::RENAME, text::DELETE];
-        match self.menu(&entries.map(|e| (e, false)), p.x, p.y) {
-            1 => self.open(),
-            2 => self.show_in_folder(),
-            3 => self.copy(false),
-            4 => self.copy(true),
-            5 => self.start_rename(),
-            6 => self.delete(),
-            _ => {}
+        let with = self.selected().first().is_some_and(|&id| self.can_open_with(id));
+        let entries: Vec<(&str, fn(&App))> = [
+            (text::OPEN, App::open as fn(&App)),
+            (text::OPEN_WITH, App::open_with),
+            (text::SHOW, App::show_in_folder),
+            (text::COPY_PATH, |a| a.copy(false)),
+            (text::COPY, |a| a.copy(true)),
+            (text::RENAME, App::start_rename),
+            (text::DELETE, App::delete),
+            (text::PROPERTIES, App::properties),
+        ]
+        .into_iter()
+        .filter(|e| with || e.0 != text::OPEN_WITH)
+        .collect();
+        let names: Vec<(&str, bool)> = entries.iter().map(|e| (e.0, false)).collect();
+        let n = self.menu(&names, p.x, p.y);
+        if let Some(e) = entries.get(n.wrapping_sub(1)) {
+            e.1(self);
         }
     }
 
@@ -1318,7 +1337,7 @@ impl App {
             p.insert(0, (utf16(text::OPENED), f.note, FORE));
         }
         pen.runs(&p, at(1).left, at(1).right - at(1).left, r.top, line);
-        if !dir {
+        if !dir || !id.is_in_archive() {
             pen.right(&text::size(size), f.note, QUIET, at(2));
         }
         pen.plain(&text::date(date, text::now()), f.note, QUIET, at(3));
@@ -1430,6 +1449,12 @@ impl App {
             0x100 | 0x104 if self.capture.get() => {
                 self.captured(w as u32);
                 self.swallow.set(true);
+                Some(0)
+            }
+            // Alt+Enter, as in the Explorer
+            0x104 if w == 0x0D => {
+                self.swallow.set(true);
+                self.properties();
                 Some(0)
             }
             0x100 => {
@@ -1677,7 +1702,7 @@ impl App {
                         let a = self.about(id);
                         let before = if self.is_opened(d.item.item as usize) { text::OPENED } else { "" };
                         let mut t = format!("{}, {before}{}", a.name, a.folder);
-                        if !a.dir {
+                        if !a.dir || !id.is_in_archive() {
                             t += &format!(", {}", text::size(a.size));
                         }
                         t += &format!(", {}", text::date(a.mtime, text::now()));
@@ -1700,6 +1725,7 @@ impl App {
                     }
                 }
                 -5 => self.row_menu(false),
+                -109 => self.drag(),
                 // selection
                 -101 | -115 => {
                     let r = self.client();
@@ -1790,6 +1816,7 @@ impl App {
                 0x113 if w == TIMER_REFRESH => {
                     KillTimer(h, TIMER_REFRESH);
                     self.refresh.set(false);
+                    self.store.borrow_mut().add_up();
                     self.search(true);
                 }
                 0x113 if w == TIMER_NOTE => {
@@ -1889,7 +1916,7 @@ pub fn run(hidden: bool, offer: bool, apart: bool) {
             PostMessageW(there, WM_SHOW, 0, 0);
             return;
         }
-        CoInitializeEx(null(), 2);
+        OleInitialize(null());
         SetPreferredAppMode(2);
         InitCommonControlsEx(&[8, 1]);
         for font in [

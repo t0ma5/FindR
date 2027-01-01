@@ -142,7 +142,7 @@ mod tests {
         p.sort();
         let s = |t: &str| t.as_bytes().to_vec();
         let want =
-            [(s("E:"), 0, true), (s("E:\\x"), 0, true), (s("E:\\x\\=<1>&.txt"), 0, false), (s("E:\\x\\a \"b\", c.txt"), 5, false)];
+            [(s("E:"), 5, true), (s("E:\\x"), 5, true), (s("E:\\x\\=<1>&.txt"), 0, false), (s("E:\\x\\a \"b\", c.txt"), 5, false)];
         assert_eq!(p, want);
     }
 }

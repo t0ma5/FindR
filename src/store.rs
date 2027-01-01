@@ -111,7 +111,6 @@ fn merge<T: Copy>(a: &[T], b: &[T], cmp: &(dyn Fn(&T, &T) -> Ordering + Sync)) -
     out
 }
 
-/// Compares two items in full.
 /// Puts more things into a list that is in order already, without looking at all of it. `down`: the largest first.
 pub fn merge_in<T: Copy, K: Ord>(list: &[T], more: Vec<T>, down: bool, key: impl Fn(T) -> K) -> Vec<T> {
     let mut more: Vec<(K, T)> = more.into_iter().map(|t| (key(t), t)).collect();
@@ -128,6 +127,7 @@ pub fn merge_in<T: Copy, K: Ord>(list: &[T], more: Vec<T>, down: bool, key: impl
     out
 }
 
+/// Compares two items in full.
 fn compare(drives: &[Index], sort: Sort, a: Id, b: Id) -> Ordering {
     let (x, y) = (&drives[a.drive()], &drives[b.drive()]);
     let (i, k) = (a.slot(), b.slot());
@@ -200,6 +200,30 @@ impl Store {
         if !self.ready {
             self.touched = Vec::new();
         }
+    }
+
+    /// Brings the sizes of folders up to date. True when one changed.
+    pub fn add_up(&mut self) -> bool {
+        let mut any = false;
+        for (d, x) in self.drives.iter_mut().enumerate().filter(|d| d.1.sums_are_old()) {
+            if x.refresh() && self.sort == Sort::Path {
+                self.ready = false;
+            }
+            let mut slots = Vec::new();
+            x.add_up(&mut slots);
+            any |= !slots.is_empty();
+            if self.ready && self.sort == Sort::Size {
+                self.touched.extend(slots.into_iter().map(|s| Id::new(d, s as usize)));
+            }
+        }
+        if !self.ready {
+            self.touched = Vec::new();
+        }
+        any
+    }
+
+    pub fn sums_are_old(&self) -> bool {
+        self.drives.iter().any(Index::sums_are_old)
     }
 
     /// How many names a place has.

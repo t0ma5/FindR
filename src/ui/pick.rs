@@ -19,6 +19,8 @@ pub struct Found {
     name: String,
     /// Only files can't be gone into.
     dir: bool,
+    /// Not one folder, but each with this name. So many there are now.
+    every: Option<usize>,
 }
 
 pub struct Pick {
@@ -62,7 +64,7 @@ fn read(dir: &str, files: bool) -> Option<Vec<Found>> {
             let name = e.file_name().to_string_lossy().into_owned();
             let dir_entry = e.file_type().ok()?.is_dir();
             let wanted = dir_entry || files && LISTS.iter().any(|e| name.to_lowercase().ends_with(e));
-            wanted.then(|| Found { path: format!("{dir}\\{name}"), name, dir: dir_entry })
+            wanted.then(|| Found { path: format!("{dir}\\{name}"), name, dir: dir_entry, every: None })
         })
         .collect();
     v.sort_by_cached_key(|f| (!f.dir, f.name.to_lowercase()));
@@ -126,7 +128,7 @@ impl App {
         let all = sys::all_drives().into_iter();
         // built-in drives are searched anyway
         all.filter(|d| what != For::Folder || !own.contains(d))
-            .map(|d| Found { name: format!("{d}\\"), path: d, dir: true })
+            .map(|d| Found { name: format!("{d}\\"), path: d, dir: true, every: None })
             .collect()
     }
 
@@ -155,15 +157,23 @@ impl App {
             })
             .map(|(rank, id)| (rank, if rank < 3 { store.path(id).len() } else { usize::MAX }, id))
             .collect();
+        let same = v.iter().filter(|v| v.0 == 0).count();
         v.sort_by_key(|v| (v.0, v.1));
         v.truncate(MOST);
-        v.into_iter()
+        let every = (what == For::Exclude && same > 0).then(|| Found {
+            path: typed.to_string(),
+            name: text::pick::every(typed),
+            dir: false,
+            every: Some(same),
+        });
+        let found = v
+            .into_iter()
             .map(|(_, _, id)| {
                 let path = String::from_utf8_lossy(&store.path(id)).into_owned();
                 let name = path.rsplit('\\').next().unwrap_or(&path).to_string();
-                Found { path, name, dir: what != For::List }
-            })
-            .collect()
+                Found { path, name, dir: what != For::List, every: None }
+            });
+        every.into_iter().chain(found).collect()
     }
 
     /// In a thread of its own: a drive that sleeps or a network can take its time.
@@ -216,8 +226,13 @@ impl App {
             for (i, f) in shown.iter().enumerate() {
                 let root = split_root(&f.path).1.is_empty();
                 // where it lies, when that isn't clear from the line above
-                let note = if at.is_some() || root { "" } else { &f.path[..f.path.len() - f.name.len() - 1] };
-                lines.push(Line::pick(&f.name, note, Act::Pick(i, self.can_take(p.what, f.dir, root))));
+                let note = match f.every {
+                    Some(n) => text::pick::every_note(n),
+                    None if at.is_some() || root => String::new(),
+                    None => f.path[..f.path.len() - f.name.len() - 1].to_string(),
+                };
+                let can = f.every.is_some() || self.can_take(p.what, f.dir, root);
+                lines.push(Line::pick(&f.name, &note, Act::Pick(i, can)));
             }
             if shown.is_empty() {
                 let t = match p.what {
@@ -230,7 +245,9 @@ impl App {
             p.shown = shown;
             p.at = at;
         }
-        let first = if lines.len() > 1 && matches!(lines[0].act(), Act::Up(_)) { 1 } else { 0 };
+        // one Enter too many must not leave out every folder with this name
+        let every = self.pick.borrow().as_ref().is_some_and(|p| p.shown.first().is_some_and(|f| f.every.is_some()));
+        let first = if lines.len() > 1 && (every || matches!(lines[0].act(), Act::Up(_))) { 1 } else { 0 };
         let n = lines.len();
         *self.lines.borrow_mut() = lines;
         let l = self.lines_list.get();

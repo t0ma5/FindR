@@ -379,7 +379,7 @@ impl App {
         } else {
             let store = self.store.borrow();
             let (x, i) = (&store.drives[id.drive()], id.slot());
-            (if x.is_dir(i) { 0 } else { x.size(i) }, x.mtime[i])
+            (x.size(i), x.mtime[i])
         };
         (if sort == Sort::Size { size } else { mtime as u64 }, String::new())
     }

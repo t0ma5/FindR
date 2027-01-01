@@ -4,7 +4,7 @@
 //! written to the disk, and when a drive goes away its names are dropped.
 
 use crate::client::Event;
-use crate::index::Index;
+use crate::index::{is_name, is_one_of, Index};
 use crate::ntfs::{push_utf8, unix_seconds, RawName, RawVolume, DIR, LIVE, ROOT};
 use crate::sys::{self, Watch};
 use std::collections::{BTreeSet, HashMap};
@@ -69,18 +69,23 @@ pub fn split_root(path: &str) -> (&str, Vec<&str>) {
 }
 
 fn list(dir: &str, exclude: &[String]) -> io::Result<Vec<(Entry, String, bool)>> {
+    let (names, paths): (Vec<String>, Vec<String>) =
+        exclude.iter().map(|x| x.trim_end_matches('\\').to_lowercase()).partition(|x| is_name(x));
     let mut out = Vec::new();
     for e in std::fs::read_dir(sys::long(&format!("{dir}\\")))? {
         let Ok(e) = e else { continue };
         let Ok(m) = e.metadata() else { continue };
         let name = e.file_name();
         let path = format!("{dir}\\{}", name.to_string_lossy());
-        if exclude.iter().any(|x| x.trim_end_matches('\\').to_lowercase() == path.to_lowercase()) {
+        if !paths.is_empty() && paths.contains(&path.to_lowercase()) {
             continue;
         }
         let mut bytes = Vec::new();
         push_utf8(name.encode_wide(), &mut bytes);
         let is_dir = m.file_attributes() & 0x10 != 0;
+        if is_dir && is_one_of(&bytes, &names) {
+            continue;
+        }
         let size = if is_dir { 0 } else { m.len() };
         // links to other folders are listed, but not followed
         let go_in = is_dir && !m.file_type().is_symlink();
@@ -426,6 +431,7 @@ mod tests {
             x.apply_folder(&below, &entries, &mut touched);
         }
         x.refresh();
+        x.add_up(&mut touched);
         let fresh = read_folder(&path, &exclude, &never).unwrap();
         assert_eq!(paths(&x), paths(&fresh));
         let sizes = |x: &Index| {

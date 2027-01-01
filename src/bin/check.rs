@@ -51,6 +51,11 @@ fn read() {
     let t = Instant::now();
     s.find(&Query::parse("a"), Sort::Date);
     println!("first search {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+    for d in &mut s.drives {
+        let t = Instant::now();
+        d.add_up(&mut Vec::new());
+        println!("{} sizes of folders {:.1} ms", d.drive, t.elapsed().as_secs_f64() * 1e3);
+    }
     let (private, peak) = sys::memory();
     println!(
         "{} items, index {:.1} MB, process {:.1} MB, highest {:.1} MB",
@@ -87,6 +92,7 @@ type List = BTreeMap<Vec<u8>, (u64, u32, bool)>;
 
 fn list(x: &mut Index) -> List {
     x.refresh();
+    x.add_up(&mut Vec::new());
     (0..x.len())
         .filter(|&i| x.visible.has(i))
         .map(|i| {
@@ -186,7 +192,7 @@ fn live(folder: &str) {
             real += 1;
             let have = a.get(p.to_str().unwrap().as_bytes());
             let size = if m.is_dir() { 0 } else { m.len() };
-            if have.is_none_or(|h| h.0 != size || h.2 != m.is_dir()) {
+            if have.is_none_or(|h| h.0 != size && !m.is_dir() || h.2 != m.is_dir()) {
                 wrong += 1;
                 if wrong < 20 {
                     println!("  WRONG {} is {size}, index has {have:?}", p.display());

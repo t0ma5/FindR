@@ -15,8 +15,9 @@ shortcut = Ctrl+Space
 # Don't show files first that were opened before:
 # remember = no
 
-# Folders to leave out, one in each line:
+# Folders to leave out, one in each line. Only a name: all folders with this name:
 # exclude = C:\\Windows
+# exclude = node_modules
 
 # More places: folders on USB, network and encrypted drives, and file lists:
 # folder = E:\\Photos
