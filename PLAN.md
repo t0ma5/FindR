@@ -4,8 +4,8 @@ Press a shortcut, type, see matching files and folders at once. Dark, light on m
 The program file is `findr.exe`.
 
 Status (2027-01-02): milestones 0 and 1 are done. Milestones 2 to 5 are built and have to prove themselves in daily use.
-There is no release yet, and the portable version is put off.
-Two parts of milestone 3 are still open: the full right-click menu of Windows, and testing with a screen reader.
+0.1.0 is built and waits until it has been in daily use for a few days. The portable version is put off.
+One part of milestone 3 is still open: testing with a screen reader.
 
 ## Why build it
 
@@ -160,9 +160,10 @@ read, and a journal that has wrapped after a long time off (then read the volume
 | USB, network and encrypted drives | None. Added ones get a normal folder scan and change watching |
 | Nightly re-read of added folders | Off. When on, at 3:00. For drives that don't tell when files change |
 
-The settings are one small text file, `%APPDATA%\FindR\settings.txt`, with the keys `shortcut`, `exclude`, `folder`, `list`
-and `daily`. Beside it the app writes one more file by itself: `opened.dat`, the files that were opened. The Settings page changes only the lines of a setting that is
-different and keeps comments. Changes made by hand count when the Settings page is opened.
+The settings are one small text file, `%APPDATA%\FindR\settings.txt`, with the keys `shortcut`, `close`, `remember`, `exclude`,
+`folder`, `list` and `daily`. Beside it the app writes one more file by itself: `opened.dat`, the files that were opened.
+The Settings page changes only the lines of a setting that is different and keeps comments. Changes made by hand count
+when the Settings page is opened. A copy can be exported and imported, as `.txt`: `.findr` is the ending of file lists.
 
 **Encrypted vault drives:** a stored index would leave the names of files in the vault readable outside it. FindR keeps
 them in memory only. For a vault that was added under "More places", it drops them when the vault is locked.
@@ -284,11 +285,10 @@ program and run with full rights. Setup is the one for daily use.
 2. **Window.** *Built, in daily test.* Shortcut, search field, list, sorting, open, show in folder, copy. Done when it can replace
    Everything for a day.
 3. **Settings.** *Built, in daily test.* Settings page with exclusions, file lists and extra drives, all empty at first and
-   set by hand. Rename, delete, saving results. *Not done, still open:* the full right-click menu of Windows, and testing
-   with a screen reader.
+   set by hand. Rename, delete, saving results. *Not done, still open:* testing with a screen reader.
 4. **Inside files.** *Built, in daily test.* Metadata, names in archives, text in documents, then documents in archives. Done when a test folder
    with every file type gives the right hits and FindR's own memory hasn't grown.
-5. **Release.** *Ready, not released.* Setup, start with Windows, x64 build, README, licence. GitHub installs, updates and
+5. **Release.** *Ready, waits for a few days of daily use.* Setup, start with Windows, x64 build, README, licence. GitHub installs, updates and
    removes both programs on a fresh Windows before a release. The portable version is put off.
 6. **Opened files first.** *Built, before 0.1.0.* Files opened before come first when a search finds them again: at most three,
    marked "Opened", the rest stays in order. A click on a column gives the plain order until the window opens again. Only
@@ -296,7 +296,7 @@ program and run with full rights. Setup is the one for daily use.
 7. **Before 0.1.0, too.** *Built.* Folders left out by name. Sizes of folders, added up in about 5 ms for 600,000 names; a
    file with several names counts once. "Open with" and "Properties". Dragging files out, as a copy or link only, so that
    a slip of the mouse never moves a file. Left out on purpose: the full right-click menu of Windows, because it loads the
-   code of other programs into FindR, and a saved index of document text.
+   code of other programs into FindR, and a saved index of document text. Settings can be exported and imported.
 
 ## Tools
 
