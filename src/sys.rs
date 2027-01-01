@@ -70,6 +70,8 @@ extern "system" {
     fn GetLogicalDrives() -> u32;
     fn QueryDosDeviceW(name: *const u16, out: *mut u16, n: u32) -> u32;
     fn GetLocalTime(t: *mut [u16; 8]);
+    fn TzSpecificLocalTimeToSystemTime(zone: *const c_void, local: *const [u16; 8], utc: *mut [u16; 8]) -> i32;
+    fn SystemTimeToFileTime(t: *const [u16; 8], f: *mut u64) -> i32;
     fn CreateEventW(s: *const c_void, manual: i32, on: i32, name: *const u16) -> Handle;
     fn ReadDirectoryChangesW(
         h: Handle,
@@ -94,6 +96,13 @@ extern "system" {
         fs: *mut u16,
         fs_len: u32,
     ) -> i32;
+    fn CreatePipe(read: *mut Handle, write: *mut Handle, s: *const SecurityAttributes, size: u32) -> i32;
+    fn SetHandleInformation(h: Handle, mask: u32, flags: u32) -> i32;
+    fn CreateJobObjectW(s: *const c_void, name: *const u16) -> Handle;
+    fn SetInformationJobObject(h: Handle, class: u32, info: *const c_void, len: u32) -> i32;
+    fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+    fn ResumeThread(h: Handle) -> u32;
+    fn TerminateProcess(h: Handle, code: u32) -> i32;
     fn LocalFree(p: *mut c_void) -> *mut c_void;
     fn OpenFileById(v: Handle, id: *const FileId, access: u32, share: u32, s: *const c_void, flags: u32) -> Handle;
     fn GetFileInformationByHandle(h: Handle, out: *mut [u32; 13]) -> i32;
@@ -122,7 +131,171 @@ extern "system" {
     ) -> i32;
     fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
     fn GetTokenInformation(t: Handle, class: u32, out: *mut c_void, len: u32, need: *mut u32) -> i32;
+    fn CreateRestrictedToken(
+        t: Handle,
+        flags: u32,
+        n1: u32,
+        disable: *const c_void,
+        n2: u32,
+        delete: *const c_void,
+        n3: u32,
+        restrict: *const c_void,
+        out: *mut Handle,
+    ) -> i32;
+    fn SetTokenInformation(t: Handle, class: u32, info: *const c_void, len: u32) -> i32;
+    fn CreateProcessAsUserW(
+        t: Handle,
+        app: *const u16,
+        line: *mut u16,
+        ps: *const c_void,
+        ts: *const c_void,
+        inherit: i32,
+        flags: u32,
+        env: *const c_void,
+        dir: *const u16,
+        start: *const StartupInfo,
+        out: *mut ProcessInfo,
+    ) -> i32;
     fn ConvertSidToStringSidW(sid: *const c_void, out: *mut *mut u16) -> i32;
+}
+
+#[repr(C)]
+struct StartupInfo {
+    cb: u32,
+    names: [*const u16; 3],
+    place: [u32; 7],
+    flags: u32,
+    show: [u16; 2],
+    more: *const u8,
+    std: [Handle; 3],
+}
+
+#[repr(C)]
+struct ProcessInfo {
+    process: Handle,
+    thread: Handle,
+    ids: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct JobLimits {
+    times: [i64; 2],
+    flags: u32,
+    working_set: [usize; 2],
+    processes: u32,
+    affinity: usize,
+    priority: u32,
+    scheduling: u32,
+    io: [u64; 6],
+    process_memory: usize,
+    job_memory: usize,
+    peaks: [usize; 2],
+}
+
+#[link(name = "ole32", kind = "raw-dylib")]
+extern "system" {
+    fn CoInitializeEx(p: *const c_void, how: u32) -> i32;
+}
+
+/// For threads that use parts of Windows that need it.
+pub fn start_com() {
+    const ON_ANY_THREAD: u32 = 0;
+    unsafe { CoInitializeEx(null(), ON_ANY_THREAD) };
+}
+
+/// The process that looks inside files. It ends when this is dropped.
+pub struct Child {
+    pub input: std::fs::File,
+    pub output: Option<std::fs::File>,
+    _process: Owned,
+    _job: Owned,
+}
+
+/// Starts `findr read` with low rights: it can read what the user can read, but write nearly nowhere, start no programs,
+/// and use only so much memory.
+pub fn start_reader(exe: &std::path::Path) -> io::Result<Child> {
+    use std::os::windows::io::FromRawHandle;
+    const MEMORY: usize = 1536 << 20;
+    unsafe {
+        const DUPLICATE_QUERY_CHANGE_ASSIGN: u32 = 2 | 8 | 0x80 | 1;
+        let mut t = null_mut();
+        check(OpenProcessToken(GetCurrentProcess(), DUPLICATE_QUERY_CHANGE_ASSIGN, &mut t))?;
+        let t = Owned(t);
+        const NO_PRIVILEGES: u32 = 1;
+        let mut low = null_mut();
+        check(CreateRestrictedToken(t.0, NO_PRIVILEGES, 0, null(), 0, null(), 0, null(), &mut low))?;
+        let low = Owned(low);
+        // S-1-16-4096: low integrity
+        let sid: [u32; 3] = [0x0000_0101, 0x1000_0000, 4096];
+        const INTEGRITY: usize = 0x20;
+        let label: [usize; 2] = [sid.as_ptr() as usize, INTEGRITY];
+        check(SetTokenInformation(low.0, 25, label.as_ptr().cast(), 16))?;
+
+        // two pipes; only their far ends go to the new process
+        let pass = SecurityAttributes { len: 24, descriptor: null_mut(), inherit: 1 };
+        let pipe = || -> io::Result<(Owned, Owned)> {
+            let (mut r, mut w) = (null_mut(), null_mut());
+            check(CreatePipe(&mut r, &mut w, &pass, 1 << 16))?;
+            Ok((Owned(r), Owned(w)))
+        };
+        let (their_in, our_in) = pipe()?;
+        let (our_out, their_out) = pipe()?;
+        check(SetHandleInformation(our_in.0, 1, 0))?;
+        check(SetHandleInformation(our_out.0, 1, 0))?;
+
+        let job = Owned::new(CreateJobObjectW(null(), null()))?;
+        const ONE_PROCESS_MEMORY_QUIET_CLOSE: u32 = 8 | 0x100 | 0x400 | 0x2000;
+        let limits = JobLimits {
+            flags: ONE_PROCESS_MEMORY_QUIET_CLOSE,
+            processes: 1,
+            process_memory: MEMORY,
+            ..Default::default()
+        };
+        let size = std::mem::size_of::<JobLimits>() as u32;
+        check(SetInformationJobObject(job.0, 9, (&limits as *const JobLimits).cast(), size))?;
+
+        const USE_STD_HANDLES: u32 = 0x100;
+        let start = StartupInfo {
+            cb: std::mem::size_of::<StartupInfo>() as u32,
+            names: [null(); 3],
+            place: [0; 7],
+            flags: USE_STD_HANDLES,
+            show: [0; 2],
+            more: null(),
+            std: [their_in.0, their_out.0, their_out.0],
+        };
+        let app: Vec<u16> = wide(&exe.to_string_lossy());
+        let mut line = wide("findr read");
+        const SUSPENDED_LOW_PRIORITY_NO_CONSOLE: u32 = 4 | 0x4000 | 0x0800_0000;
+        let mut p = ProcessInfo { process: null_mut(), thread: null_mut(), ids: [0; 2] };
+        check(CreateProcessAsUserW(
+            low.0,
+            app.as_ptr(),
+            line.as_mut_ptr(),
+            null(),
+            null(),
+            1,
+            SUSPENDED_LOW_PRIORITY_NO_CONSOLE,
+            null(),
+            null(),
+            &start,
+            &mut p,
+        ))?;
+        let (process, thread) = (Owned(p.process), Owned(p.thread));
+        let in_job = check(AssignProcessToJobObject(job.0, process.0));
+        if let Err(e) = in_job {
+            TerminateProcess(process.0, 1);
+            return Err(e);
+        }
+        ResumeThread(thread.0);
+        let file = |h: Owned| {
+            let f = std::fs::File::from_raw_handle(h.0);
+            std::mem::forget(h);
+            f
+        };
+        Ok(Child { input: file(our_in), output: Some(file(our_out)), _process: process, _job: job })
+    }
 }
 
 pub fn wide(s: &str) -> Vec<u16> {
@@ -265,7 +438,7 @@ impl Volume {
         let mut at = 8;
         for _ in 0..n(4) {
             let letters = n(at + 16) as usize;
-            let name = b[at + 20..at + 20 + letters * 2].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
+            let name = b[at + 20..at + 20 + letters * 2].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c));
             names.push((n(at + 8), name.collect()));
             at += n(at) as usize;
         }
@@ -367,6 +540,21 @@ pub fn ntfs_drives() -> Vec<String> {
         .collect()
 }
 
+/// Runs with admin rights.
+pub fn is_admin() -> bool {
+    const QUERY: u32 = 8;
+    const ELEVATION: u32 = 20;
+    unsafe {
+        let mut t = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), QUERY, &mut t) == 0 {
+            return false;
+        }
+        let t = Owned(t);
+        let (mut on, mut need) = (0u32, 0);
+        GetTokenInformation(t.0, ELEVATION, (&mut on as *mut u32).cast(), 4, &mut need) != 0 && on != 0
+    }
+}
+
 /// The user this process runs as, like "S-1-5-21-...".
 pub fn user_sid() -> io::Result<String> {
     const TOKEN_QUERY: u32 = 8;
@@ -405,6 +593,25 @@ pub fn now_and_last_three() -> (u64, u64) {
     unsafe { GetLocalTime(&mut t) };
     let today = t[4] as u64 * 3600 + t[5] as u64 * 60 + t[6] as u64;
     (now, now - (today + 21 * 3600) % 86_400)
+}
+
+/// Year, month and day, here.
+pub fn today() -> (u32, u32, u32) {
+    let mut t = [0u16; 8];
+    unsafe { GetLocalTime(&mut t) };
+    (t[0] as u32, t[1] as u32, t[3] as u32)
+}
+
+/// Seconds since 1970 when this day begins here. 0 for days before that.
+pub fn midnight(year: u32, month: u32, day: u32) -> u64 {
+    let local = [year as u16, month as u16, 0, day as u16, 0, 0, 0, 0];
+    let (mut utc, mut f) = ([0u16; 8], 0u64);
+    unsafe {
+        if TzSpecificLocalTimeToSystemTime(null(), &local, &mut utc) == 0 || SystemTimeToFileTime(&utc, &mut f) == 0 {
+            return 0;
+        }
+    }
+    (f / 10_000_000).saturating_sub(11_644_473_600)
 }
 
 /// Tells what changes in a folder and below.
@@ -476,7 +683,7 @@ impl Watch {
         let mut at = 0;
         while at + 12 <= b.len() {
             let name = b.get(at + 12..at + 12 + n(at + 8)).unwrap_or_default();
-            let units: Vec<u16> = name.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let units: Vec<u16> = name.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
             out.push((n(at + 4) as u32, String::from_utf16_lossy(&units)));
             if n(at) == 0 {
                 break;

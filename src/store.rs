@@ -21,11 +21,19 @@ pub enum Sort {
 pub struct Id(pub u32);
 
 const SLOT: u32 = 28;
-pub const MOST_DRIVES: usize = 16;
+pub const MOST_DRIVES: usize = 15;
+/// Not a drive: the slot is a place in a list of things found in archives.
+const IN_ARCHIVE: usize = 15;
 
 impl Id {
     fn new(drive: usize, slot: usize) -> Id {
         Id((drive as u32) << SLOT | slot as u32)
+    }
+    pub fn in_archive(place: usize) -> Id {
+        Id::new(IN_ARCHIVE, place)
+    }
+    pub fn is_in_archive(self) -> bool {
+        self.drive() == IN_ARCHIVE
     }
     pub fn drive(self) -> usize {
         (self.0 >> SLOT) as usize

@@ -90,7 +90,7 @@ fn icon_image(size: u32) -> Vec<u8> {
     // Mask bit 1 means transparent.
     for row in pixels.chunks_exact(size as usize * 4).rev() {
         let mut bits = vec![0u8; mask_row as usize];
-        for (x, pixel) in row.chunks_exact(4).enumerate() {
+        for (x, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
             if pixel[3] == 0 {
                 bits[x / 8] |= 0x80 >> (x % 8);
             }

@@ -299,6 +299,7 @@ extern "system" {
     pub fn RegisterHotKey(h: H, id: i32, with: u32, key: u32) -> i32;
     pub fn UnregisterHotKey(h: H, id: i32) -> i32;
     pub fn GetWindowTextLengthW(h: H) -> i32;
+    pub fn SetWindowTextW(h: H, t: *const u16) -> i32;
     pub fn GetWindowTextW(h: H, b: *mut u16, n: i32) -> i32;
     pub fn LoadCursorW(i: H, n: *const u16) -> H;
     pub fn LoadImageW(i: H, n: *const u16, kind: u32, w: i32, h: i32, flags: u32) -> H;

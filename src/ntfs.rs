@@ -159,7 +159,7 @@ fn parse_record(rec: &mut [u8], number: u32, raw: bool, out: &mut Piece) {
                     let bytes = v.get(0x42..0x42 + units * 2)?;
                     let off = out.text.len();
                     push_utf8(
-                        bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])),
+                        bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)),
                         &mut out.text,
                     );
                     out.names.push(RawName {

@@ -6,6 +6,7 @@
 
 mod ffi;
 mod files;
+mod inside;
 mod page;
 mod text;
 
@@ -14,9 +15,11 @@ use findr_core::client::{Event, Place, Stop};
 use findr_core::index::to_utf16;
 use findr_core::search::{marks, Query};
 use findr_core::settings::{self, Settings, Shortcut};
+use findr_core::setup::{self, Standing};
 use findr_core::store::{Id, Sort, Store};
 use findr_core::{service, sys};
 use std::cell::{Cell, RefCell};
+use inside::Inside;
 use page::{Act, Line, Page, Question, Undo};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::mem::ManuallyDrop;
@@ -38,14 +41,20 @@ const WM_EVENTS: u32 = 0x8001;
 const WM_SHOW: u32 = 0x8002;
 /// For measuring from outside: microseconds of the last search (0) or the last time the window opened (1).
 const WM_TOOK: u32 = 0x8003;
+const WM_FOUND: u32 = 0x8004;
+/// Installing is over; 0 when it went well.
+const WM_INSTALLED: u32 = 0x8005;
 
 const TIMER_REFRESH: usize = 1;
 const TIMER_NOTE: usize = 2;
 const TIMER_DRIVES: usize = 7;
+const TIMER_INSIDE: usize = 8;
 
 // heights and widths for 96 dpi
 const TOP: i32 = 60;
 const HEAD: i32 = 32;
+const TOGGLES: i32 = 36;
+const FIELD: i32 = 44;
 const ROW: i32 = 36;
 const STATUS: i32 = 32;
 const SIDE: i32 = 20;
@@ -108,6 +117,12 @@ struct App {
     rename: RefCell<Option<files::Rename>>,
     rename_proc: Cell<Option<Proc>>,
     held: Cell<bool>,
+    inside: Inside,
+    /// Only here to offer the update.
+    offers: Cell<bool>,
+    installing: Cell<bool>,
+    /// Start the installed program when this one ends.
+    hand_over: Cell<bool>,
 }
 
 thread_local! {
@@ -154,6 +169,10 @@ thread_local! {
         rename: RefCell::default(),
         rename_proc: Cell::new(None),
         held: Cell::new(false),
+        inside: Inside::new(),
+        offers: Cell::new(false),
+        installing: Cell::new(false),
+        hand_over: Cell::new(false),
     });
 }
 
@@ -188,6 +207,26 @@ impl MenuEntry {
 }
 
 const OF_A_MENU: u32 = 1;
+
+/// What is typed into a field.
+fn text_of(field: H) -> String {
+    unsafe {
+        let n = GetWindowTextLengthW(field);
+        let mut b = vec![0u16; n as usize + 1];
+        let n = GetWindowTextW(field, b.as_mut_ptr(), n + 1);
+        String::from_utf16_lossy(&b[..n as usize])
+    }
+}
+
+/// What a row shows.
+struct About {
+    name: String,
+    folder: String,
+    dir: bool,
+    size: u64,
+    mtime: u32,
+    offline: bool,
+}
 
 fn down(key: i32) -> bool {
     unsafe { GetKeyState(key) < 0 }
@@ -331,6 +370,7 @@ impl App {
                 DestroyIcon(old);
             }
             SendMessageW(self.edit.get(), 0x30, new.search as usize, 1);
+            SendMessageW(self.inside.field.get(), 0x30, new.search as usize, 1);
         }
     }
 
@@ -348,12 +388,16 @@ impl App {
         const NO_ZORDER_NO_ACTIVATE: u32 = 0x14;
         let high = self.dp(24);
         let left = self.dp(SIDE + 24 + 16);
-        let top = self.dp(TOP + HEAD) + 2;
+        let top = self.head() + self.dp(HEAD) + 1;
         let width = r.right - 2 * self.dp(EDGE);
         unsafe {
             let y = (self.dp(TOP) - high) / 2;
             SetWindowPos(
                 self.edit.get(), null_mut(), left, y, r.right - left - self.dp(MENU), high, NO_ZORDER_NO_ACTIVATE,
+            );
+            SetWindowPos(
+                self.inside.field.get(), null_mut(), left, self.dp(TOP + TOGGLES) + (self.dp(FIELD) - high) / 2,
+                r.right - left - self.dp(MENU), high, NO_ZORDER_NO_ACTIVATE,
             );
             // a short list is only as high as its rows: Windows draws a line beside the empty part
             let room = (r.bottom - self.dp(STATUS) - 1 - top).max(0);
@@ -368,6 +412,7 @@ impl App {
             SetWindowPos(l, null_mut(), (r.right - wide) / 2, top, wide, high, NO_ZORDER_NO_ACTIVATE);
             let show = |h, on| ShowWindow(h, if on { 8 } else { 0 });
             show(self.edit.get(), page == Page::Search);
+            show(self.inside.field.get(), page == Page::Search && self.inside.documents.get());
             show(self.list.get(), page == Page::Search && rows > 0);
             show(l, page == Page::Settings);
             InvalidateRect(self.window.get(), null(), 0);
@@ -408,24 +453,30 @@ impl App {
     // ---- searching ----
 
     fn typed(&self) -> String {
-        unsafe {
-            let n = GetWindowTextLengthW(self.edit.get());
-            let mut b = vec![0u16; n as usize + 1];
-            let n = GetWindowTextW(self.edit.get(), b.as_mut_ptr(), n + 1);
-            String::from_utf16_lossy(&b[..n as usize])
-        }
+        text_of(self.edit.get())
     }
 
     /// `again`: the same words, because files have changed. Then the selection and the place in the list stay.
     fn search(&self, again: bool) {
         let t = Instant::now();
         let q = Query::parse(&self.typed());
-        let kept = if again { self.selected() } else { Vec::new() };
+        if again && self.inside.on(&q) {
+            // what was found inside stays; only what is gone goes
+            return self.show_found();
+        }
         let (sort, turned) = self.sort.get();
         let mut rows = self.store.borrow_mut().find(&q, sort);
         if turned {
             rows.reverse();
         }
+        let rows = self.start_inside(&q, rows);
+        self.show_rows(q, rows, again);
+        self.took[0].set(t.elapsed().as_micros() as usize);
+    }
+
+    /// `again`: the selection and the place in the list stay.
+    fn show_rows(&self, q: Query, rows: Vec<Id>, again: bool) {
+        let kept = if again { self.selected() } else { Vec::new() };
         let n = rows.len();
         *self.query.borrow_mut() = q;
         if again && *self.rows.borrow() == rows {
@@ -442,7 +493,6 @@ impl App {
             Vec::new()
         };
         *self.rows.borrow_mut() = rows;
-        self.took[0].set(t.elapsed().as_micros() as usize);
 
         let list = self.list.get();
         self.layout();
@@ -501,6 +551,7 @@ impl App {
     }
 
     fn path(&self, id: Id) -> Vec<u16> {
+        let id = self.outside(id);
         let mut p = to_utf16(&self.store.borrow().path(id));
         if p.len() == 2 {
             p.push(b'\\' as u16); // "C:" alone means something else to Windows
@@ -534,7 +585,9 @@ impl App {
 
     /// What came in meanwhile.
     fn catch_up(&self) {
-        unsafe { PostMessageW(self.window.get(), WM_EVENTS, 0, 0) };
+        for m in [WM_EVENTS, WM_FOUND] {
+            unsafe { PostMessageW(self.window.get(), m, 0, 0) };
+        }
     }
 
     fn take_events(&self) {
@@ -660,6 +713,8 @@ impl App {
             // the rows are found again when the window opens
             *self.rows.borrow_mut() = Vec::new();
             SendMessageW(self.list.get(), 0x102F, 0, 0);
+            self.reset_inside();
+            self.rows.borrow_mut().clear();
         }
     }
 
@@ -784,7 +839,10 @@ impl App {
 
     /// Puts the paths on the clipboard as text, and with `files` also so that they can be pasted in a folder.
     fn copy(&self, files: bool) {
-        let paths: Vec<Vec<u16>> = self.selected().into_iter().map(|id| self.path(id)).collect();
+        let ids = self.selected();
+        // what lies in an archive is no file that could be copied
+        let files = files && !ids.iter().any(|id| id.is_in_archive());
+        let paths: Vec<Vec<u16>> = ids.into_iter().map(|id| self.whole_path(id)).collect();
         if paths.is_empty() {
             return;
         }
@@ -822,12 +880,50 @@ impl App {
     }
 
     fn install_service(&self) {
-        let (Ok(exe), Ok(sid)) = (std::env::current_exe(), service::own_sid()) else { return };
-        let (exe, args) = (wide(&exe.to_string_lossy()), wide(&format!("install {sid}")));
-        let r = unsafe { ShellExecuteW(self.window.get(), wide("runas").as_ptr(), exe.as_ptr(), args.as_ptr(), null(), 1) };
-        if r <= 32 && r != 5 {
+        let Ok(sid) = service::own_sid() else { return };
+        if self.installing.replace(true) {
+            return;
+        }
+        let w = self.window.get() as usize;
+        setup::close_others(w as H);
+        std::thread::spawn(move || {
+            let code = match setup::as_admin(&format!("install {sid}")) {
+                Ok(()) => 0,
+                Err(e) => e.raw_os_error().unwrap_or(1),
+            };
+            unsafe { PostMessageW(w as H, WM_INSTALLED, code as usize, 0) };
+        });
+    }
+
+    fn installed(&self, code: i32) {
+        self.installing.set(false);
+        const SAID_NO: i32 = 1223;
+        if code == 0 {
+            if !self.offers.get() {
+                // the first time: on, until it is switched off in the settings
+                let _ = setup::start_with_windows(true);
+            }
+            if std::env::current_exe().is_ok_and(|e| e != service::installed_exe()) {
+                self.hand_over.set(true);
+                unsafe { PostQuitMessage(0) };
+            }
+        } else if self.offers.get() {
+            // the old one was closed for this
+            self.hand_over.set(true);
+            unsafe { PostQuitMessage(0) };
+        } else if code != SAID_NO {
             self.say(text::NOT_INSTALLED);
         }
+    }
+
+    fn offer_update(&self, old: Option<String>) {
+        self.ask(Question {
+            title: text::UPDATE_TITLE.to_string(),
+            text: text::update(old.as_deref(), setup::VERSION),
+            button: text::UPDATE,
+            then: Box::new(|a| a.install_service()),
+            first: 1,
+        });
     }
 
     // ---- menus ----
@@ -992,8 +1088,9 @@ impl App {
             self.fill(dc, x, y, x + dot, y + dot, 1);
         }
         self.fill(dc, 0, dp(TOP), r.right, dp(TOP) + 1, 3);
+        self.paint_toggles(&pen, &f, r);
 
-        let head = dp(TOP) + 1;
+        let head = self.head() + 1;
         let (sort, turned) = self.sort.get();
         for (i, (left, right)) in self.columns(self.list_width()).into_iter().enumerate() {
             let on = sort == [Sort::Name, Sort::Path, Sort::Size, Sort::Date][i];
@@ -1033,6 +1130,7 @@ impl App {
             pen.runs(&[(s, f.note, QUIET)], x, w, top, r.bottom);
             x += w + dp(SIDE);
         }
+        x = self.paint_progress(&pen, &f, r, x);
         self.paint_note(&pen, &f, r, x);
     }
 
@@ -1064,7 +1162,7 @@ impl App {
 
     fn paint_empty(&self, pen: &Pen, f: &Fonts, r: Rect) {
         let dp = |n| self.dp(n);
-        let middle = (dp(TOP + HEAD) + r.bottom - dp(STATUS)) / 2;
+        let middle = (self.head() + dp(HEAD) + r.bottom - dp(STATUS)) / 2;
         let center = |s: &str, font: H, color: u32, y: i32| {
             let s = utf16(s);
             unsafe { SelectObject(pen.dc, font) };
@@ -1094,6 +1192,8 @@ impl App {
             text::READING
         } else if self.query.borrow().is_empty() {
             text::TYPE_SOMETHING
+        } else if self.inside.runs() {
+            text::LOOKING
         } else {
             text::NOTHING
         };
@@ -1120,14 +1220,7 @@ impl App {
         }
         unsafe { SetBkMode(dc, 1) };
 
-        let store = self.store.borrow();
-        let x = &store.drives[id.drive()];
-        let i = id.slot();
-        let dir = x.is_dir(i);
-        let name = String::from_utf8_lossy(x.names.get(i)).into_owned();
-        let folder = String::from_utf8_lossy(&x.folder(i)).into_owned();
-        let (size, date, offline) = (x.size(i), x.mtime[i], x.offline);
-        drop(store);
+        let About { name, folder, dir, size, mtime: date, offline } = self.about(id);
 
         let image = self.icon(&name, dir);
         let images = self.images.get();
@@ -1197,8 +1290,15 @@ impl App {
             0x71 => self.start_rename(),
             0x2E if in_list => self.delete(),
             0x5A if ctrl && in_list => self.undo(),
+            0x31 if ctrl => self.toggle(true),
+            0x32 if ctrl => self.toggle(false),
             0x09 => unsafe {
-                SetFocus(if in_list { self.edit.get() } else { list });
+                // the field, "Text inside" when it is there, the list
+                let second = self.inside.documents.get().then(|| self.inside.field.get());
+                let order: Vec<H> = [Some(self.edit.get()), second, Some(list)].into_iter().flatten().collect();
+                let now = order.iter().position(|h| *h == GetFocus()).unwrap_or(0);
+                let step = if shift { order.len() - 1 } else { 1 };
+                SetFocus(order[(now + step) % order.len()]);
             },
             // up, down, page up, page down, and with Ctrl home and end move in the list
             0x26 | 0x28 | 0x21 | 0x22 if !in_list && !shift => unsafe {
@@ -1222,10 +1322,10 @@ impl App {
     fn delete_word(&self) {
         unsafe {
             let (mut from, mut to) = (0u32, 0u32);
-            let e = self.edit.get();
+            let e = GetFocus();
             SendMessageW(e, 0xB0, &mut from as *mut u32 as usize, &mut to as *mut u32 as isize);
             if from == to {
-                let t = utf16(&self.typed());
+                let t = utf16(&text_of(e));
                 let before = &t[..(to as usize).min(t.len())];
                 let end = before.iter().rposition(|&c| c != 32).map_or(0, |i| i + 1);
                 from = before[..end].iter().rposition(|&c| c == 32).map_or(0, |i| i + 1) as u32;
@@ -1329,6 +1429,8 @@ impl App {
             let p = SetWindowLongPtrW(edit, -4, edit_proc as *const () as isize);
             self.edit_proc.set(Some(std::mem::transmute::<isize, Proc>(p)));
 
+            self.make_field(w, instance);
+
             // report, virtual, no header, drawn by us, selection always shown
             const LIST: u32 = 0x4000_0000 | 1 | 0x1000 | 0x4000 | 0x400 | 8;
             self.make_fonts();
@@ -1350,8 +1452,10 @@ impl App {
         }
         let s = self.settings.borrow().shortcut;
         self.shortcut.set(s);
-        self.taken.set(!self.register(s));
-        self.sync_places(false);
+        if !self.offers.get() {
+            self.taken.set(!self.register(s));
+            self.sync_places(false);
+        }
     }
 
     fn hit(&self, l: isize) -> isize {
@@ -1395,12 +1499,16 @@ impl App {
                 // its right side under the dots
                 self.main_menu(w.right - self.dp(MENU), w.top + self.dp(TOP));
             }
-        } else if y < self.dp(TOP + HEAD) {
+        } else if y < self.head() {
+            return self.click_toggle(x, y);
+        } else if y < self.head() + self.dp(HEAD) {
             let x = x - self.dp(EDGE);
             let hit = self.columns(self.list_width()).iter().position(|c| x >= c.0 && x < c.1);
             if let Some(i) = hit {
                 self.set_sort([Sort::Name, Sort::Path, Sort::Size, Sort::Date][i]);
             }
+        } else if inside(&self.inside.cancel.get(), x, y) {
+            self.cancel_inside();
         } else if inside(&self.install.get(), x, y) {
             self.install_service();
         }
@@ -1501,7 +1609,7 @@ impl App {
                 0x10 => self.hide(),
                 // becomes active
                 0x06 if w & 0xFFFF != 0 && !self.edit.get().is_null() => {
-                    if GetFocus() != self.list.get() {
+                    if GetFocus() != self.list.get() && GetFocus() != self.inside.field.get() {
                         self.focus();
                     }
                 }
@@ -1524,6 +1632,12 @@ impl App {
                 // the frame would be drawn light for a moment when the window loses the focus
                 0x86 => return Some(DefWindowProcW(h, m, w, -1)),
                 0x111 if l as H == self.edit.get() && w >> 16 == 0x300 => self.search(false),
+                0x111 if l as H == self.inside.field.get() && w >> 16 == 0x300 => self.search(false),
+                0x113 if w == TIMER_INSIDE => {
+                    KillTimer(h, TIMER_INSIDE);
+                    self.send_inside();
+                }
+                WM_FOUND => self.take_found(),
                 0x113 if matches!(w, TIMER_REFRESH | TIMER_DRIVES) && self.busy() => {}
                 0x113 if w == TIMER_DRIVES => {
                     KillTimer(h, TIMER_DRIVES);
@@ -1570,6 +1684,7 @@ impl App {
                 }
                 WM_EVENTS => self.take_events(),
                 WM_SHOW => self.show(),
+                WM_INSTALLED => self.installed(w as i32),
                 WM_TOOK => return Some(self.took[w.min(1)].get() as isize),
                 0x02 => PostQuitMessage(0),
                 _ => return None,
@@ -1608,16 +1723,30 @@ unsafe extern "system" fn list_proc(h: H, m: u32, w: usize, l: isize) -> isize {
     r.unwrap_or_else(|| CallWindowProcW(old, h, m, w, l))
 }
 
+/// Not as a child with our rights and folders, but the way a click on it would.
+fn start_installed() {
+    let exe = wide(&service::installed_exe().to_string_lossy());
+    unsafe {
+        AllowSetForegroundWindow(u32::MAX);
+        ShellExecuteW(null_mut(), null(), exe.as_ptr(), null(), null(), 1);
+    }
+}
+
 unsafe extern "system" fn lines_proc(h: H, m: u32, w: usize, l: isize) -> isize {
     let (r, old) = APP.with(|a| (a.lines_message(m, w), a.lines_proc.get().unwrap()));
     r.unwrap_or_else(|| CallWindowProcW(old, h, m, w, l))
 }
 
-pub fn run(hidden: bool) {
+/// `offer`: to install or update, when this isn't the installed program.
+pub fn run(hidden: bool, offer: bool) {
+    let standing = if offer { setup::standing() } else { Standing::Ready };
+    if matches!(standing, Standing::Copy) {
+        return start_installed();
+    }
     unsafe {
         let class = wide(CLASS);
         let there = FindWindowW(class.as_ptr(), null());
-        if !there.is_null() {
+        if !there.is_null() && matches!(standing, Standing::Ready) {
             AllowSetForegroundWindow(u32::MAX);
             PostMessageW(there, WM_SHOW, 0, 0);
             return;
@@ -1652,6 +1781,7 @@ pub fn run(hidden: bool) {
         // no title bar, can be resized, in the task bar while it is open
         const STYLE: u32 = 0x8000_0000 | 0x0004_0000 | 0x0008_0000 | 0x0002_0000 | 0x0200_0000;
         const IN_TASK_BAR: u32 = 0x0004_0000;
+        APP.with(|a| a.offers.set(matches!(standing, Standing::Other(_))));
         let w = CreateWindowExW(
             IN_TASK_BAR, class.as_ptr(), wide("FindR").as_ptr(), STYLE, -32000, -32000, 100, 100, null_mut(), null_mut(),
             instance, null(),
@@ -1661,11 +1791,18 @@ pub fn run(hidden: bool) {
             if !hidden {
                 a.show();
             }
+            if let Standing::Other(old) = standing {
+                a.offer_update(old);
+            }
         });
         let mut m: Msg = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
             TranslateMessage(&m);
             DispatchMessageW(&m);
+        }
+        if APP.with(|a| a.hand_over.get()) {
+            DestroyWindow(w);
+            start_installed();
         }
     }
     std::process::exit(0);

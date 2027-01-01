@@ -2,13 +2,17 @@
 
 FindR finds files and folders by name on Windows. Press a keyboard shortcut, type, and the matching files show up while you type. Simple, light and Rust(y). The project was born as an alternative to [Everything by voidtools](https://www.voidtools.com/).
 
+## Install
+
+Get `findr-arm64.exe` or `findr-x64.exe` from the [releases](https://github.com/t0ma5/FindR/releases), start it and choose "Install". Windows asks for admin rights once. FindR then starts with Windows and waits for Ctrl+Space. Both can be changed in the settings.
+
+The program is not signed, so Windows may warn before it starts.
+
+To update, start the newer file: it offers to take the place of the old one. To remove FindR, use the list of installed apps in the Windows settings. Your FindR settings stay.
+
 ## Status
 
-Early, not released.
-
-What works now is the app window, which opens with the global shortcut Ctrl+Space, and the Settings page, where you can change the shortcut. If another program already uses the keys, FindR says so. You can open, copy, rename and delete what was found, and save the results to a file.
-
-Not done yet: the full right-click menu of Windows, and testing with a screen reader.
+Young. Not done yet: the full right-click menu of Windows, a portable version, and testing with a screen reader.
 
 The plan and the measurements so far are in [PLAN.md](PLAN.md).
 
@@ -16,7 +20,7 @@ The plan and the measurements so far are in [PLAN.md](PLAN.md).
 
 FindR reads the list of files straight from the NTFS file table. That is fast, but Windows allows it only with admin rights.
 
-The window itself must not run as admin, because then every file you open from it would run as admin too. So a small Windows service reads the file table and sends names, sizes and dates to the window. The window runs as a normal program. Installing the service needs admin rights once: FindR offers it when it starts. `findr.exe uninstall`, run as admin, takes it away again.
+The window itself must not run as admin, because then every file you open from it would run as admin too. So a small Windows service reads the file table and sends names, sizes and dates to the window. The window runs as a normal program. Installing the service needs admin rights once: FindR offers it when it starts.
 
 The service reads only built-in NTFS drives. Other places can be added in the settings. The window reads those itself, with your own rights, so they need no service.
 
@@ -24,7 +28,8 @@ The service reads only built-in NTFS drives. Other places can be added in the se
 
 Open the menu (the three dots) and choose "Settings". The lists there are empty until you add something.
 
-- **Shortcut.** The keys that open FindR.
+- **Shortcut.** The keys that open FindR. If another program already uses them, FindR says so.
+- **Start with Windows.** Without a window, so that the shortcut works at once.
 - **Left out.** Folders that are not found, with everything in them. This saves memory, too.
 - **More places.** Folders or whole drives on USB, network and encrypted drives. FindR reads them once and then watches them for changes. When a drive goes away, its names are dropped, and when it comes back, it is read again. Some drives don't tell when files change: for those, "Read them again every night" reads all added folders again at 3:00. This switch shows up once a folder is added.
 - **File lists.** `.efu` files from Everything or FindR, for drives that are not connected. What they hold is marked "Offline" and can't be renamed or deleted. FindR reads a list again when its file changes.
@@ -43,7 +48,7 @@ The lines in the settings file:
 | `list = C:\Lists\old disk.efu` | Adds a file list. One line for each |
 | `daily = yes` | Reads the added folders again every night at 3:00 |
 
-FindR can hold 16 places: built-in drives, added folders and file lists together. A file list counts once for each drive in it.
+FindR can hold 15 places: built-in drives, added folders and file lists together. A file list counts once for each drive in it.
 
 ## Search words
 
@@ -59,7 +64,34 @@ FindR can hold 16 places: built-in drives, added folders and file lists together
 | `folder:` | Only folders, for example `folder: report` |
 | `photos\img` | Names that start with `img`, in a folder whose name ends with `photos`, and everything inside them |
 
+| `size:>100mb` `size:1mb..5mb` | Files by size |
+| `dm:today` `dm:week` `dm:2026-03` `dm:>2026-01-15` | By date modified. Also `yesterday`, `month` and `year`, for the last 30 and 365 days |
+| `cute near:3 cat` | Both words, at most 3 words apart |
+| `case:Anna` | Capital letters count |
+| `accents:café` | Accents count |
+
 A plain word also matches the folders above a file. Capital letters and accents make no difference: `cafe` finds `Cafés`.
+
+## Looking inside files
+
+Two buttons below the search field. Both are off each time the window opens. Files are opened at that moment, so this takes longer than searching for names. Results come in one by one, and you can cancel.
+
+- **Inside documents** shows a second field, "Text inside". The first field still says which files to look at, for example `ext:pdf invoice`. In "Text inside" you can use words, `"quotes"`, `|`, `!`, `near:`, `case:` and `accents:`.
+- **Inside archives** also finds names of files in archives. With both on, documents in archives are read, too.
+
+@KINDS@
+
+What files say about themselves can be searched without a button:
+
+| Type | For |
+|---|---|
+| `artist:` `album:` `genre:` `year:` | Music |
+| `title:` | Music, videos and documents |
+| `length:>5min` `length:3:30` | Music and videos |
+| `camera:` `taken:2026-03` | Photos |
+| `author:"anna smith"` | Documents and photos |
+
+Not read: scanned pages without text, files with a password, and cloud files that are not on this PC. FindR says how many files it could not read. A separate process with few rights opens the files. It ends when the window closes, and nothing of what it reads is saved.
 
 ## Keys
 
@@ -67,7 +99,8 @@ A plain word also matches the folders above a file. Capital letters and accents 
 |---|---|
 | Ctrl+Space | Show the window |
 | Down, Up, Page up, Page down | Move in the list without leaving the search field |
-| Tab | Go to the list and back. In the list, Shift and Ctrl select several |
+| Ctrl+1, Ctrl+2 | Switch "Inside documents" and "Inside archives" |
+| Tab | Go to the next field or the list. In the list, Shift and Ctrl select several |
 | Enter | Open |
 | Ctrl+Enter | Show in folder |
 | Ctrl+Shift+C | Copy the full path |

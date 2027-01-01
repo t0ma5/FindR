@@ -2,6 +2,7 @@
 //! sending what changes. It takes one letter from outside and writes nothing to the disk.
 
 use crate::ntfs::Table;
+use crate::setup;
 use crate::sys::{self, wide, Handle, Pipe, Volume};
 use crate::wire;
 use std::ffi::c_void;
@@ -359,10 +360,10 @@ pub fn install(sid: &str) -> io::Result<()> {
     if unsafe { StartServiceW(s.0, 0, null()) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(())
+    setup::register()
 }
 
-/// Stops and removes the service. The program file goes too, unless it is the one that runs.
+/// Stops and removes the service and the program. Needs admin rights.
 pub fn uninstall() -> io::Result<()> {
     let m = manager()?;
     let s = Service::new(unsafe { OpenServiceW(m.0, wide(NAME).as_ptr(), ALL) })?;
@@ -370,8 +371,13 @@ pub fn uninstall() -> io::Result<()> {
     if unsafe { DeleteService(s.0) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    if std::fs::remove_file(installed_exe()).is_ok() {
-        let _ = std::fs::remove_dir(installed_exe().parent().unwrap());
+    setup::unregister();
+    let (exe, folder) = (installed_exe(), installed_exe().parent().unwrap().to_path_buf());
+    if std::fs::remove_file(&exe).is_err() {
+        setup::delete_later(&exe);
+    }
+    if std::fs::remove_dir(&folder).is_err() {
+        setup::delete_later(&folder);
     }
     Ok(())
 }

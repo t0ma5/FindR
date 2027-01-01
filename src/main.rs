@@ -1,13 +1,15 @@
-//! findr                  the window
+//! findr                  the window. From outside its place in Program Files it offers to install or update
+//! findr --here           the window, without that offer
 //! findr --hidden         the same, but it waits for the shortcut
 //! findr install USER     copies the program and sets up the service (needs admin rights)
 //! findr uninstall        takes both away
 //! findr service USER     what Windows starts
+//! findr read             looks inside files, started by the window
 #![windows_subsystem = "windows"]
 
 mod ui;
 
-use findr_core::service;
+use findr_core::{service, setup};
 use std::io;
 
 fn main() {
@@ -16,13 +18,21 @@ fn main() {
     let result = match args.first().map(String::as_str) {
         Some("service") => user().and_then(|u| service::service(u)),
         Some("install") => user().and_then(|u| service::install(u)),
-        Some("uninstall") => service::uninstall(),
+        Some("uninstall") => setup::remove(),
+        Some("read") => {
+            findr_core::reader::serve();
+            Ok(())
+        }
         Some("--hidden") => {
-            ui::run(true);
+            ui::run(true, false);
+            Ok(())
+        }
+        Some("--here") => {
+            ui::run(false, false);
             Ok(())
         }
         _ => {
-            ui::run(false);
+            ui::run(false, true);
             Ok(())
         }
     };

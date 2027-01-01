@@ -60,8 +60,12 @@ pub struct Rename {
 }
 
 impl App {
-    fn offline(&self, id: Id) -> bool {
-        self.store.borrow().drives[id.drive()].offline
+    /// Why this can't be changed, if so.
+    fn fixed(&self, id: Id) -> Option<&'static str> {
+        if id.is_in_archive() {
+            return Some(text::ONLY_IN_ARCHIVE);
+        }
+        self.store.borrow().drives[id.drive()].offline.then_some(text::ONLY_A_LIST)
     }
 
     // ---- rename ----
@@ -70,8 +74,8 @@ impl App {
         self.end_rename(false);
         let Some(&id) = self.selected().first() else { return };
         let path = self.path(id);
-        if self.offline(id) {
-            return self.say(text::ONLY_A_LIST);
+        if let Some(why) = self.fixed(id) {
+            return self.say(why);
         }
         if path.len() <= 3 {
             return;
@@ -151,8 +155,8 @@ impl App {
 
     pub fn delete(&self) {
         let ids = self.selected();
-        if ids.iter().any(|&id| self.offline(id)) {
-            return self.say(text::ONLY_A_LIST);
+        if let Some(why) = ids.iter().find_map(|&id| self.fixed(id)) {
+            return self.say(why);
         }
         if ids.iter().any(|&id| self.path(id).len() <= 3) {
             return self.say(text::WHOLE_DRIVE);
@@ -223,9 +227,10 @@ impl App {
         }
         // names of an encrypted drive would be readable outside it
         let own: Vec<String> = {
+            let drives: HashSet<usize> = ids.iter().map(|&id| self.outside(id).drive()).collect();
             let store = self.store.borrow();
             let watching = self.watching.borrow();
-            let used = |d: usize| ids.iter().any(|id| id.drive() == d);
+            let used = |d: usize| drives.contains(&d);
             let folder = |s: &str| matches!(watching.get(s), Some((Place::Folder(_), _)));
             (0..store.drives.len())
                 .filter(|&d| folder(&store.drives[d].source) && used(d))
@@ -260,16 +265,9 @@ impl App {
     }
 
     fn write_results(&self, path: &str, kind: Kind, ids: &[Id]) -> std::io::Result<()> {
-        let store = self.store.borrow();
-        let text_of = |b: &[u8]| String::from_utf16_lossy(&to_utf16(b));
         let mut items = ids.iter().map(|id| {
-            let (x, i) = (&store.drives[id.drive()], id.slot());
-            Item {
-                name: text_of(x.names.get(i)),
-                folder: text_of(&x.folder(i)),
-                size: (!x.is_dir(i)).then(|| x.size(i)),
-                mtime: x.mtime[i],
-            }
+            let a = self.about(*id);
+            Item { name: a.name, folder: a.folder, size: (!a.dir).then_some(a.size), mtime: a.mtime }
         });
         let mut s = [0u16; 8];
         const LIST_SEPARATOR: u32 = 0xC;

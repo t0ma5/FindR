@@ -1,10 +1,14 @@
 //! Turns what was typed into a set of items.
 //!
 //! Space = both, `|` = either (binds tighter), `!` = not, "..." = these words in this order, `*` and `?` = the whole
-//! name, `a\b` = across folders, `ext:` `file:` `folder:`. A plain word also matches through the folders above an item.
+//! name, `a\b` = across folders, `ext:` `file:` `folder:` `size:` `dm:`, `a near:6 b` = at most 6 words apart, `case:`
+//! and `accents:` in front of a word = exact. A plain word also matches through the folders above an item.
+//! Words about what is in a file (`artist:` and others) only narrow by kind here; `meta` holds the rest.
 
-use crate::index::{simplify, Bits, Index, Names};
+use crate::index::{simplify, to_utf16, Bits, Index, Names};
 use crate::pool::Pool;
+use crate::sys;
+use crate::words::{self, MetaTest};
 
 const PART: usize = 1 << 15; // items per piece of work, a multiple of 64
 
@@ -208,6 +212,13 @@ enum Pattern {
     Ext(Vec<Vec<u8>>),
     Files,
     Folders,
+    /// From, and up to but without.
+    Size(u64, u64),
+    Date(u64, u64),
+    /// Words, each at most so many words away from the one before.
+    Near(Vec<(Vec<u8>, usize)>),
+    /// Upper and lower case, or accents, count.
+    Exact { loose: Vec<u8>, want: Vec<u8>, case: bool, accents: bool },
 }
 
 #[derive(Debug, PartialEq)]
@@ -220,6 +231,7 @@ struct Atom {
 #[derive(Debug, PartialEq, Default)]
 pub struct Query {
     groups: Vec<Vec<Atom>>,
+    pub meta: Vec<MetaTest>,
 }
 
 fn plain(s: &str) -> Vec<u8> {
@@ -228,15 +240,98 @@ fn plain(s: &str) -> Vec<u8> {
     out
 }
 
-fn atom(text: &str, quoted: bool) -> Option<Atom> {
-    let (not, text) = match text.strip_prefix('!') {
-        Some(t) if !quoted => (true, t),
-        _ => (false, text),
+/// Like `simplify`, but upper and lower case or accents can stay.
+fn exact(name: &[u16], case: bool, accents: bool) -> Vec<u8> {
+    let mut tmp = Vec::new();
+    sys::decompose(name, &mut tmp);
+    let mut out = Vec::with_capacity(tmp.len());
+    for c in char::decode_utf16(tmp.iter().copied()) {
+        let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
+        let mut b = [0u8; 4];
+        if !accents && matches!(c, '\u{300}'..='\u{36F}') {
+            continue;
+        } else if case {
+            out.extend_from_slice(c.encode_utf8(&mut b).as_bytes());
+        } else {
+            c.to_lowercase().for_each(|l| out.extend_from_slice(l.encode_utf8(&mut b).as_bytes()));
+        }
+    }
+    out
+}
+
+/// Whole letters only: an "e" is not found where an accent follows it.
+fn has(text: &[u8], word: &[u8]) -> bool {
+    let fits = |o: usize| {
+        let same = |w: u8, h: u8| w == h || w == b' ' && matches!(h, b'-' | b'_' | b'.');
+        let end = o + word.len();
+        end <= text.len()
+            && word.iter().zip(&text[o..end]).all(|(w, h)| same(*w, *h))
+            // 0xCC and 0xCD 0x80 to 0xAF: the accents after a letter
+            && !matches!(text[end..], [0xCC, ..] | [0xCD, 0x80..=0xAF, ..])
     };
+    (0..=text.len()).any(fits)
+}
+
+/// Whether the words stand close enough, in any order. `text` is simplified.
+fn near(words: &[(Vec<u8>, usize)], text: &[u8]) -> bool {
+    // the number of the word that each byte belongs to
+    let mut number = Vec::with_capacity(text.len());
+    let (mut n, mut inside) = (0usize, false);
+    for &b in text {
+        let letter = b.is_ascii_alphanumeric() || b >= 0x80;
+        n += (letter && !inside) as usize;
+        inside = letter;
+        number.push(n);
+    }
+    let places = |w: &[u8]| -> Vec<(usize, usize)> {
+        let all = (0..text.len()).filter(|&o| !w.is_empty() && starts(&text[o..], w));
+        all.map(|o| (number[o], number[o + w.len() - 1])).collect()
+    };
+    let mut reached = places(&words[0].0);
+    for (w, most) in &words[1..] {
+        let mut next = places(w);
+        next.retain(|b| reached.iter().any(|a| (b.0.abs_diff(a.1)).min(a.0.abs_diff(b.1)) <= *most && a != b));
+        reached = next;
+    }
+    !reached.is_empty()
+}
+
+const MOST_APART: usize = 100;
+
+/// `near:6`, or `near:` while the number is still being typed.
+fn near_word(text: &str) -> Option<usize> {
+    let n = text.strip_prefix("near:")?;
+    if n.is_empty() { Some(6) } else { n.parse().ok().map(|n: usize| n.min(MOST_APART)) }
+}
+
+/// `quote`: where the quotes began. What stands before them can still be `!`, `case:` and the like.
+/// `all`: with the words that make sense for files only, not for text.
+fn atom(text: &str, quote: Option<usize>, all: bool) -> Option<Atom> {
+    let mut rest = text;
+    let mut plain_from = quote.unwrap_or(usize::MAX);
+    let (mut not, mut case, mut accents) = (false, false, false);
+    while plain_from > 0 {
+        let (cut, flag) = if let Some(r) = rest.strip_prefix('!') {
+            (r, &mut not)
+        } else if let Some(r) = rest.strip_prefix("case:") {
+            (r, &mut case)
+        } else if let Some(r) = rest.strip_prefix("accents:") {
+            (r, &mut accents)
+        } else {
+            break;
+        };
+        *flag = true;
+        plain_from = plain_from.saturating_sub(rest.len() - cut.len());
+        rest = cut;
+    }
+    let text = rest;
     if text.is_empty() {
         return None;
     }
-    let what = if quoted {
+    let what = if case || accents {
+        let want = exact(&text.encode_utf16().collect::<Vec<_>>(), case, accents);
+        Pattern::Exact { loose: plain(text), want, case, accents }
+    } else if quote.is_some() || !all {
         Pattern::Word(plain(text))
     } else if text == "file:" {
         Pattern::Files
@@ -248,6 +343,12 @@ fn atom(text: &str, quoted: bool) -> Option<Atom> {
             return None;
         }
         Pattern::Ext(list)
+    } else if let Some(t) = text.strip_prefix("size:") {
+        let (from, to) = words::size(t)?;
+        Pattern::Size(from, to)
+    } else if let Some(t) = text.strip_prefix("dm:") {
+        let (from, to) = words::date(t)?;
+        Pattern::Date(from, to)
     } else if text.contains(['*', '?']) {
         let pat = plain(text);
         let longest = pat.split(|b| matches!(b, b'*' | b'?')).max_by_key(|p| p.len()).unwrap_or(&[]);
@@ -264,23 +365,38 @@ impl Query {
     pub fn is_empty(&self) -> bool {
         self.groups.is_empty()
     }
+
     pub fn parse(text: &str) -> Query {
+        Query::read(text, true)
+    }
+
+    /// What is typed into "Text inside": words, "quotes", `|`, `!`, `near:`, `case:` and `accents:`.
+    pub fn parse_text(text: &str) -> Query {
+        Query::read(text, false)
+    }
+
+    fn read(text: &str, all: bool) -> Query {
         let mut q = Query::default();
         let mut group = Vec::new();
         let mut word = String::new();
-        let (mut quoted, mut in_quotes) = (false, false);
+        let mut apart = None;
+        let (mut quote, mut in_quotes) = (None, false);
         for c in text.chars().chain([' ']) {
             match c {
                 '"' => {
                     in_quotes = !in_quotes;
-                    quoted = true;
+                    quote = quote.or(Some(word.len()));
                 }
                 '|' | ' ' if !in_quotes => {
-                    group.extend(atom(&word, quoted));
+                    if quote.is_none() && near_word(&word).is_some() {
+                        apart = near_word(&word);
+                    } else {
+                        q.take(&word, quote, all, &mut group);
+                    }
                     word.clear();
-                    quoted = false;
+                    quote = None;
                     if c == ' ' && !group.is_empty() {
-                        q.groups.push(std::mem::take(&mut group));
+                        q.close(&mut group, &mut apart);
                     }
                 }
                 c => word.push(c),
@@ -288,13 +404,198 @@ impl Query {
         }
         // a quote that isn't closed yet: the user is still typing
         if in_quotes {
-            group.extend(atom(word.trim_end(), true));
+            q.take(word.trim_end(), quote, all, &mut group);
         }
         if !group.is_empty() {
-            q.groups.push(group);
+            q.close(&mut group, &mut apart);
         }
         q
     }
+
+    fn take(&mut self, word: &str, quote: Option<usize>, all: bool, group: &mut Vec<Atom>) {
+        if all {
+            // also `artist:"two words"`
+            let (not, w) = word.strip_prefix('!').map_or((false, word), |w| (true, w));
+            if quote != Some(0) {
+                match words::meta(w, not) {
+                    words::Found::Test(test, kinds) => {
+                        self.meta.push(test);
+                        let list = kinds.iter().map(|k| k.as_bytes().to_vec()).collect();
+                        self.groups.push(vec![Atom { not: false, what: Pattern::Ext(list) }]);
+                        return;
+                    }
+                    words::Found::Unfinished => return,
+                    words::Found::No => {}
+                }
+            }
+        }
+        group.extend(atom(word, quote, all));
+    }
+
+    /// A finished group. After `near:` its word joins the one before.
+    fn close(&mut self, group: &mut Vec<Atom>, apart: &mut Option<usize>) {
+        let mut g = std::mem::take(group);
+        let most = apart.take();
+        if let (Some(most), [Atom { not: false, what: Pattern::Word(w) }]) = (most, &mut g[..]) {
+            if let Some([Atom { not: false, what }]) = self.groups.last_mut().map(|g| &mut g[..]) {
+                match what {
+                    Pattern::Word(first) => {
+                        *what = Pattern::Near(vec![(std::mem::take(first), 0), (std::mem::take(w), most)]);
+                        return;
+                    }
+                    Pattern::Near(words) => {
+                        words.push((std::mem::take(w), most));
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.groups.push(g);
+    }
+
+    /// At least one word is about this thing, not only about where it lies.
+    pub fn touches(&self, it: &Item) -> bool {
+        self.groups.iter().flatten().any(|a| !a.not && a.fits(it))
+    }
+
+    /// The same rules for one thing that is in no index, such as a file in an archive.
+    pub fn fits(&self, it: &Item) -> bool {
+        self.groups.iter().all(|g| g.iter().any(|a| a.fits(it)))
+    }
+}
+
+/// Something with the folders above it.
+pub struct Item {
+    /// Simplified, the thing itself first, then what it lies in.
+    names: Vec<Vec<u8>>,
+    raw: Vec<Vec<u16>>,
+    dir: bool,
+    size: u64,
+    mtime: u32,
+}
+
+impl Item {
+    /// `path`: with backslashes, from the drive on.
+    pub fn new(path: &str, dir: bool, size: u64, mtime: u32) -> Item {
+        let raw: Vec<Vec<u16>> = path.rsplit('\\').map(|n| n.encode_utf16().collect()).collect();
+        let names = path.rsplit('\\').map(plain).collect();
+        Item { names, raw, dir, size, mtime }
+    }
+}
+
+impl Atom {
+    fn fits(&self, it: &Item) -> bool {
+        let inside = |name: &[u8], w: &[u8]| (0..=name.len()).any(|o| starts(&name[o..], w));
+        let yes = match &self.what {
+            Pattern::Word(w) => it.names.iter().any(|n| inside(n, w)),
+            Pattern::Glob(p, _) => glob(p, &it.names[0]),
+            Pattern::Ext(l) => !it.dir && l.iter().any(|e| ends(&it.names[0], &[b".", &e[..]].concat())),
+            Pattern::Path(p) => (0..it.names.len()).any(|s| {
+                p.iter().rev().enumerate().all(|(k, part)| {
+                    let Some(n) = it.names.get(s + k) else { return k == p.len() - 1 && part.is_empty() };
+                    if k == 0 {
+                        starts(n, part)
+                    } else if k == p.len() - 1 {
+                        ends(n, part)
+                    } else {
+                        same_all(part, n)
+                    }
+                })
+            }),
+            Pattern::Files => !it.dir,
+            Pattern::Folders => it.dir,
+            Pattern::Size(from, to) => !it.dir && (*from..*to).contains(&it.size),
+            Pattern::Date(from, to) => (*from..*to).contains(&(it.mtime as u64)),
+            Pattern::Near(words) => near(words, &it.names[0]),
+            Pattern::Exact { want, case, accents, .. } => it.raw.iter().any(|n| has(&exact(n, *case, *accents), want)),
+        };
+        yes != self.not
+    }
+}
+
+/// Looks for the words of a query in a text that comes in pieces.
+pub struct TextSearch<'a> {
+    q: &'a Query,
+    found: Vec<Vec<bool>>,
+    text: String,
+    exact: bool,
+    /// How much of the end stays for the next round, so that nothing is missed between two.
+    keep: usize,
+}
+
+const ROUND: usize = 1 << 18;
+
+impl<'a> TextSearch<'a> {
+    pub fn new(q: &'a Query) -> TextSearch<'a> {
+        let atoms = || q.groups.iter().flatten();
+        let near = atoms().any(|a| matches!(a.what, Pattern::Near(_)));
+        TextSearch {
+            q,
+            found: q.groups.iter().map(|g| vec![false; g.len()]).collect(),
+            text: String::new(),
+            exact: atoms().any(|a| matches!(a.what, Pattern::Exact { .. })),
+            keep: if near { 16 << 10 } else { 2 << 10 },
+        }
+    }
+
+    /// True when the answer is known to be yes already.
+    pub fn feed(&mut self, piece: &str) -> bool {
+        // line breaks and wide gaps count as one space
+        for w in piece.split_whitespace() {
+            self.text.push_str(w);
+            self.text.push(' ');
+        }
+        if self.text.len() < ROUND {
+            return false;
+        }
+        self.look();
+        let mut from = self.text.len() - self.keep;
+        while !self.text.is_char_boundary(from) {
+            from += 1;
+        }
+        self.text.drain(..from);
+        let sure = |(g, f): (&Vec<Atom>, &Vec<bool>)| g.iter().zip(f).any(|(a, f)| *f && !a.not);
+        self.q.groups.iter().zip(&self.found).all(sure)
+    }
+
+    fn look(&mut self) {
+        let raw: Vec<u16> = if self.exact { self.text.encode_utf16().collect() } else { Vec::new() };
+        let simple = if self.text.is_ascii() { self.text.to_ascii_lowercase().into_bytes() } else { plain(&self.text) };
+        for (g, f) in self.q.groups.iter().zip(&mut self.found) {
+            for (a, f) in g.iter().zip(f).filter(|(_, f)| !**f) {
+                *f = match &a.what {
+                    Pattern::Word(w) => contains(&simple, w),
+                    Pattern::Near(words) => words.iter().all(|w| contains(&simple, &w.0)) && near(words, &simple),
+                    Pattern::Exact { loose, want, case, accents } => {
+                        contains(&simple, loose) && has(&exact(&raw, *case, *accents), want)
+                    }
+                    _ => true,
+                };
+            }
+        }
+    }
+
+    pub fn end(mut self) -> bool {
+        self.look();
+        self.q.groups.iter().zip(&self.found).all(|(g, f)| g.iter().zip(f).any(|(a, f)| *f != a.not))
+    }
+}
+
+fn contains(text: &[u8], word: &[u8]) -> bool {
+    let Some(&first) = word.first() else { return true };
+    // only a gap can look like something else
+    if first == b' ' {
+        return (0..text.len()).any(|o| starts(&text[o..], word));
+    }
+    let mut from = 0;
+    while let Some(o) = text[from..].iter().position(|b| *b == first) {
+        if starts(&text[from + o..], word) {
+            return true;
+        }
+        from += o + 1;
+    }
+    false
 }
 
 struct Shared(*mut u64);
@@ -306,6 +607,20 @@ impl Shared {
     unsafe fn or(&self, i: usize, on: bool) {
         *self.0.add(i / 64) |= (on as u64) << (i % 64);
     }
+}
+
+/// Everything that passes `keep`.
+fn by_test(x: &Index, pool: &mut Pool, keep: &(dyn Fn(usize) -> bool + Sync)) -> Bits {
+    let mut set = Bits::new(x.len());
+    let out = Shared(set.0.as_mut_ptr());
+    let out = &out;
+    pool.run(x.len().div_ceil(PART), &|p| {
+        for i in p * PART..((p + 1) * PART).min(x.len()) {
+            // SAFETY: parts start at multiples of 64, so each word belongs to one thread
+            unsafe { out.or(i, keep(i)) };
+        }
+    });
+    set
 }
 
 /// Names that contain `word` and pass `keep`.
@@ -396,6 +711,15 @@ fn find(x: &Index, pool: &mut Pool, a: &Atom) -> Bits {
             with_contents(x, pool, &mut s);
             s
         }
+        Pattern::Size(from, to) => by_test(x, pool, &|i| !x.is_dir(i) && (*from..*to).contains(&x.size(i))),
+        Pattern::Date(from, to) => by_test(x, pool, &|i| (*from..*to).contains(&(x.mtime[i] as u64))),
+        Pattern::Near(words) => by_name(x, pool, &words[0].0, &|i| near(words, x.search_name(i))),
+        Pattern::Exact { loose, want, case, accents } => {
+            let mut s =
+                by_name(x, pool, loose, &|i| has(&exact(&to_utf16(x.names.get(i)), *case, *accents), want));
+            with_contents(x, pool, &mut s);
+            s
+        }
         Pattern::Files => {
             let mut s = Bits(x.dir_bits().0.clone());
             s.0.resize(x.len().div_ceil(64), 0);
@@ -413,6 +737,7 @@ fn find(x: &Index, pool: &mut Pool, a: &Atom) -> Bits {
     }
     set
 }
+
 
 /// None when nothing was typed: an empty search shows nothing. `x` must be refreshed.
 pub fn search(x: &Index, pool: &mut Pool, q: &Query) -> Option<Bits> {
@@ -469,6 +794,8 @@ pub fn marks(q: &Query, name: &str) -> Vec<bool> {
             Pattern::Word(w) => mark(w),
             Pattern::Glob(p, _) => p.split(|b| matches!(b, b'*' | b'?')).for_each(&mut mark),
             Pattern::Path(parts) => parts.iter().for_each(|p| mark(p)),
+            Pattern::Near(words) => words.iter().for_each(|w| mark(&w.0)),
+            Pattern::Exact { loose, .. } => mark(loose),
             _ => {}
         }
     }
@@ -482,46 +809,8 @@ mod tests {
 
     /// The same rules, written the slow and obvious way.
     fn slow(x: &Index, q: &Query, i: usize) -> bool {
-        let has = |name: &[u8], w: &[u8]| (0..=name.len()).any(|o| starts(&name[o..], w));
-        let up = |i: usize| {
-            let mut v = vec![i];
-            while let Some(up) = x.above(*v.last().unwrap()) {
-                v.push(up);
-            }
-            v
-        };
-        q.groups.iter().all(|g| {
-            g.iter().any(|a| {
-                let yes = match &a.what {
-                    Pattern::Word(w) => up(i).iter().any(|&d| has(x.search_name(d), w)),
-                    Pattern::Glob(p, _) => glob(p, x.search_name(i)),
-                    Pattern::Ext(l) => {
-                        !x.is_dir(i) && l.iter().any(|e| ends(x.search_name(i), &[b".", &e[..]].concat()))
-                    }
-                    Pattern::Path(p) => {
-                        let chain = up(i);
-                        (0..chain.len()).any(|s| {
-                            p.iter().rev().enumerate().all(|(k, part)| {
-                                let Some(&d) = chain.get(s + k) else {
-                                    return k == p.len() - 1 && part.is_empty();
-                                };
-                                let n = x.search_name(d);
-                                if k == 0 {
-                                    starts(n, part)
-                                } else if k == p.len() - 1 {
-                                    ends(n, part)
-                                } else {
-                                    same_all(part, n)
-                                }
-                            })
-                        })
-                    }
-                    Pattern::Files => !x.is_dir(i),
-                    Pattern::Folders => x.is_dir(i),
-                };
-                yes != a.not
-            })
-        })
+        let path = String::from_utf8_lossy(&x.path(i)).into_owned();
+        q.fits(&Item::new(&path, x.is_dir(i), x.size(i), x.mtime[i]))
     }
 
     #[test]
@@ -544,7 +833,8 @@ mod tests {
                 "e", "cat", "CAFÉ", "cafe", "saa", "sää", "привет", "\"cute cat\"", "\"read me", "cute cat",
                 "cat|report !pdf", "*.pdf", "*a*", "?at*", "ка*", "ext:jpg;txt", "file: lib", "folder: lib",
                 "report\\img", "c:\\re", "\\lib", "lib\\", "!e", "zzzz", "c:", "img_1", "a|b|c|zz", "*", "?",
-                "xreportcutecatcafephotoimgindexmodule",
+                "xreportcutecatcafephotoimgindexmodule", "case:CAT", "case:cat", "accents:cafe", "accents:CAFÉ",
+                "case:accents:\"Cute Cat\"", "size:>1kb", "!size:<1gb", "dm:<2020", "cute near:3 cat", "cat near:1 photo",
             ] {
                 let q = Query::parse(text);
                 let got = search(&x, &mut pool, &q).unwrap();
@@ -589,8 +879,50 @@ mod tests {
     }
 
     #[test]
+    fn exact_words() {
+        let yes = |q: &str, name: &str| Query::parse(q).fits(&Item::new(name, false, 5_000_000, 1_700_000_000));
+        assert!(yes("case:Cat", "a Cat") && !yes("case:Cat", "a cat") && yes("case:Uber", "Über"));
+        assert!(yes("accents:uber", "UBER") && !yes("accents:uber", "über") && yes("accents:über", "ÜBER"));
+        assert!(!yes("accents:cafe", "café") && yes("accents:caf", "café"));
+        assert!(yes("case:\"Cute Cat\"", "x Cute-Cat") && !yes("case:\"Cute Cat\"", "x cute-cat"));
+        assert!(yes("!case:cat", "CAT") && yes("!\"cute dog\"", "cute cat") && !yes("!\"cute cat\"", "cute_cat"));
+        assert!(yes("size:>4mb size:<=5mb", "x") && yes("size:5mb", "x") && !yes("size:>5mb", "x"));
+        assert!(yes("size:1mb..5mb dm:2023 dm:2023-11 !dm:2024", "x") && !yes("dm:>2023", "x"));
+        assert!(yes("size: dm:> cat", "cat")); // still typing
+    }
+
+    #[test]
+    fn near_words() {
+        let yes = |q: &str, name: &str| Query::parse(q).fits(&Item::new(name, false, 0, 0));
+        assert!(yes("cute near:2 cat", "cute little cat") && yes("cat near:2 cute", "cute little cat"));
+        assert!(!yes("cute near:1 cat", "cute little cat") && yes("cute near: cat", "cute little cat"));
+        assert!(yes("a1 near:1 b2 near:1 c3", "a1-b2-c3") && !yes("a1 near:1 b2 near:1 c3", "a1-b2-x-c3"));
+        assert!(!yes("cat near:3 cat", "one cat") && yes("cat near:3 cat", "cat cat"));
+    }
+
+    #[test]
+    fn text_in_pieces() {
+        let look = |q: &str, pieces: &[&str]| {
+            let q = Query::parse_text(q);
+            let mut t = TextSearch::new(&q);
+            pieces.iter().any(|p| t.feed(p)) || t.end()
+        };
+        let text = ["The quiet", "zebra\n  crossing", "Übergang *.pdf"];
+        for q in ["zebra", "\"quiet zebra crossing\"", "ubergang", "quiet near:2 crossing", "x|zebra", "!horse", "*.pdf"] {
+            assert!(look(q, &text), "{q}");
+        }
+        for q in ["horse", "\"zebra quiet\"", "!zebra", "the near:2 crossing", "case:zebrA"] {
+            assert!(!look(q, &text), "{q}");
+        }
+        // over the edge between two rounds
+        let long = "word ".repeat(ROUND / 5 - 1);
+        assert!(look("\"quiet zebra\" !horse", &[&long, "quiet", "zebra", &long, &long]));
+        assert!(!look("zebra !quiet", &[&long, "quiet", &long, "zebra"]));
+    }
+
+    #[test]
     fn empty_search_is_nothing() {
-        for t in ["", "  ", "|", "!", "\"", "ext:"] {
+        for t in ["", "  ", "|", "!", "\"", "ext:", "size:", "size:>", "dm:", "near:5", "case:", "artist:"] {
             assert_eq!(Query::parse(t), Query::default(), "{t:?}");
         }
     }

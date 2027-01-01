@@ -6,12 +6,18 @@ pub const SEARCH: &str = "Search";
 pub const COLUMNS: [&str; 4] = ["Name", "Path", "Size", "Date modified"];
 pub const TYPE_SOMETHING: &str = "Type to search";
 pub const NOTHING: &str = "Nothing found";
+pub const LOOKING: &str = "Looking inside";
+pub const IN_DOCUMENTS: &str = "Inside documents";
+pub const IN_ARCHIVES: &str = "Inside archives";
+pub const TEXT_INSIDE: &str = "Text inside";
 pub const READING: &str = "Reading your drives";
 pub const NO_SERVICE: [&str; 2] = [
     "FindR needs a small service to read your drives.",
     "Windows asks for admin rights, only this once.",
 ];
 pub const INSTALL: &str = "Install";
+pub const UPDATE_TITLE: &str = "Update FindR?";
+pub const UPDATE: &str = "Update";
 pub const NOT_INSTALLED: &str = "The service could not be installed";
 
 pub const OPEN: &str = "Open";
@@ -40,6 +46,7 @@ pub const NOT_ALLOWED: &str = "Windows doesn't allow changes here";
 pub const IN_USE: &str = "Another program is using it";
 pub const BAD_NAME: &str = "A name can't be empty or have any of these: \\ / : * ? \" < > |";
 pub const ONLY_A_LIST: &str = "This comes from a file list, so it can't be changed here";
+pub const ONLY_IN_ARCHIVE: &str = "This is inside an archive, so it can't be changed here";
 pub const WHOLE_DRIVE: &str = "This doesn't work for a whole drive";
 pub const DELETE_TEXT: &str = "You can get them back from there. Folders go with everything in them.";
 pub const NOT_DELETED: &str = "Not everything could be deleted";
@@ -53,10 +60,12 @@ pub const SAVE_KINDS: &str =
 pub const ALREADY: &str = "This is already searched or on the list";
 pub const NOT_CONNECTED: &str = "Not connected";
 pub const READING_IT: &str = "Being read";
-pub const TOO_MANY: &str = "too many places, 16 is the most";
+pub const TOO_MANY: &str = "too many places, 15 is the most";
 
 pub mod settings {
-    pub const KEYS: &str = "Keys";
+    pub const KEYS: &str = "Opening";
+    pub const AUTOSTART: &str = "Start with Windows";
+    pub const AUTOSTART_NOTE: &str = "Without a window, so that the shortcut works at once";
     pub const SHORTCUT: &str = "Shortcut that opens FindR";
     pub const LEFT_OUT: &str = "Left out";
     pub const ADD_EXCLUDE: &str = "Leave out a folder";
@@ -87,6 +96,10 @@ pub mod settings {
     }
 }
 
+pub fn update(old: Option<&str>, new: &str) -> String {
+    let old = old.map_or("Another version is installed".to_string(), |v| format!("Version {v} is installed"));
+    format!("{old}, this is version {new}. Windows asks for admin rights. Your settings stay.")
+}
 pub fn names(n: usize) -> String {
     if n == 1 { "1 name".to_string() } else { format!("{} names", number(n)) }
 }
@@ -155,6 +168,28 @@ pub fn results(n: usize, selected: usize) -> String {
     } else {
         all
     }
+}
+
+pub fn progress(done: usize, total: usize) -> String {
+    format!("Read {} of {}", number(done), number(total))
+}
+
+/// `problems`: counted in the order of `reader::Problem`.
+pub fn not_read(problems: &[u32]) -> String {
+    const WHY: [&str; 7] = ["", "with a password", "without text", "of an unknown kind", "too large", "damaged", "not opened"];
+    let all: u32 = problems.iter().skip(1).sum();
+    if all == 0 {
+        return String::new();
+    }
+    let parts: Vec<String> = (1..WHY.len())
+        .filter(|&i| problems[i] > 0)
+        .map(|i| format!("{} {}", number(problems[i] as usize), WHY[i]))
+        .collect();
+    format!("Not read: {}", parts.join(", "))
+}
+
+pub fn too_many(n: usize) -> String {
+    format!("Stopped after {}", number(n))
 }
 
 pub fn size(b: u64) -> String {

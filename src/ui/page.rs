@@ -16,6 +16,7 @@ pub enum Page {
 pub enum Act {
     Nothing,
     Shortcut,
+    Autostart,
     AddExclude,
     RemoveExclude(usize),
     AddFolder,
@@ -214,6 +215,11 @@ impl App {
         add(t::KEYS, "", Act::Nothing, None);
         add(t::SHORTCUT, &self.shortcut.get().to_string(), Act::Shortcut, None);
 
+        // another copy of the program would not be the one that starts
+        if std::env::current_exe().is_ok_and(|e| e == service::installed_exe()) {
+            add(t::AUTOSTART, t::AUTOSTART_NOTE, Act::Autostart, Some(setup::starts_with_windows()));
+        }
+
         add(t::LEFT_OUT, "", Act::Nothing, None);
         for (i, p) in s.exclude.iter().enumerate() {
             add(p, "", Act::RemoveExclude(i), None);
@@ -266,6 +272,12 @@ impl App {
         let removed = match act {
             Act::Nothing => return,
             Act::Shortcut => return self.start_capture(),
+            Act::Autostart => {
+                if setup::start_with_windows(!setup::starts_with_windows()).is_err() {
+                    self.say(text::NOT_SAVED);
+                }
+                return self.make_lines();
+            }
             Act::Daily => {
                 new.daily = !new.daily;
                 self.change(new);
@@ -411,6 +423,9 @@ impl App {
     }
 
     pub fn answer(&self, button: usize) {
+        if self.offers.get() && button == 0 {
+            return unsafe { PostQuitMessage(0) };
+        }
         let q = self.question.borrow_mut().take();
         self.hold(|| {
             self.go(Page::Search);
