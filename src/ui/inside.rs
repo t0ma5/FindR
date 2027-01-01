@@ -115,6 +115,10 @@ impl App {
         let hit = self.inside.buttons.get().iter().position(|b| inside(b, x, y));
         match hit {
             Some(i) => self.toggle(i == 0),
+            // the whole row belongs to the field
+            None if y > self.dp(TOP + TOGGLES) => unsafe {
+                SetFocus(self.inside.field.get());
+            },
             None => self.focus(),
         }
     }

@@ -125,6 +125,8 @@ struct App {
     filters: Cell<[Rect; 4]>,
     pick: RefCell<Option<pick::Pick>>,
     pick_field: Cell<H>,
+    /// What had the keyboard when another window came to the front.
+    was_in: Cell<H>,
     /// Some while the folders for the newest words are on their way, with the Enter that waits for them.
     pick_late: Cell<Option<Option<bool>>>,
     pick_proc: Cell<Option<Proc>>,
@@ -184,6 +186,7 @@ thread_local! {
         filters: Cell::default(),
         pick: RefCell::default(),
         pick_field: Cell::new(null_mut()),
+        was_in: Cell::new(null_mut()),
         pick_late: Cell::default(),
         pick_proc: Cell::new(None),
         listed: Arc::default(),
@@ -1680,9 +1683,15 @@ impl App {
                 }
                 0x14 => return Some(1),
                 0x10 => self.hide(),
-                // becomes active
-                0x06 if w & 0xFFFF != 0 && !self.edit.get().is_null() => {
-                    if GetFocus() != self.list.get() && GetFocus() != self.inside.field.get() {
+                // another window comes to the front
+                0x06 if w & 0xFFFF == 0 => self.was_in.set(GetFocus()),
+                // back again: typing goes on where it was
+                0x06 if !self.edit.get().is_null() => {
+                    let was = self.was_in.get();
+                    let ours = [self.edit.get(), self.inside.field.get(), self.list.get(), self.lines_list.get(), self.pick_field.get()];
+                    if ours.contains(&was) && IsWindowVisible(was) != 0 {
+                        SetFocus(was);
+                    } else {
                         self.focus();
                     }
                 }

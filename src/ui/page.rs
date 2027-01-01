@@ -201,9 +201,13 @@ impl App {
         self.focus();
     }
 
-    /// Puts the keyboard where this page needs it.
+    /// Puts the keyboard where this page needs it. Whoever types in "Text inside" stays there.
     pub fn focus(&self) {
         unsafe {
+            let field = self.inside.field.get();
+            if self.page.get() == Page::Search && GetFocus() == field && IsWindowVisible(field) != 0 {
+                return;
+            }
             SetFocus(match self.page.get() {
                 Page::Search => self.edit.get(),
                 Page::Settings => self.lines_list.get(),
