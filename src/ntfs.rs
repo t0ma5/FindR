@@ -428,11 +428,16 @@ impl Table {
                 }
             }
         }
+        // What comes into a folder or leaves it changes its date. Windows writes that into the record a while later,
+        // and the journal doesn't tell when: without asking, the folder would keep its old date here.
+        let dir = meta.flags & DIR != 0;
+        let id = number as u64 | (u16_at(rec, 0x10).unwrap_or(0) as u64) << 48;
+        let now = if dir { self.vol.date(id).ok().map(unix_seconds) } else { None };
         Ok(State {
             rec: number,
-            dir: meta.flags & DIR != 0,
+            dir,
             size: p.far_sizes.last().map_or(meta.size, |s| s.1),
-            mtime: meta.mtime,
+            mtime: now.unwrap_or(meta.mtime),
             names: p
                 .names
                 .iter()

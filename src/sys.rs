@@ -448,17 +448,28 @@ impl Volume {
         Ok(Some(&mut out[12..12 + len]))
     }
 
-    /// Size, date (Windows file time) and all names of a file with the folders they are in, asked from Windows itself.
-    /// `id` is the record number with its sequence number on top.
-    pub fn links(&self, id: u64) -> io::Result<(u64, u64, Vec<(u32, Vec<u16>)>)> {
+    /// When a file or folder was changed, as Windows knows it now. `id`: with its sequence number.
+    pub fn date(&self, id: u64) -> io::Result<u64> {
+        let info = self.look(id)?.1;
+        Ok((info[6] as u64) << 32 | info[5] as u64)
+    }
+
+    fn look(&self, id: u64) -> io::Result<(Owned, [u32; 13])> {
         const READ_ATTRIBUTES: u32 = 0x80;
         const BACKUP_AND_NO_REPARSE: u32 = 0x0220_0000;
-        const HARD_LINKS: u32 = 46;
         let ask = FileId { len: 24, kind: 0, id, unused: 0 };
         let h = unsafe { OpenFileById(self.0 .0, &ask, READ_ATTRIBUTES, 7, null(), BACKUP_AND_NO_REPARSE) };
         let h = Owned::new(h)?;
         let mut info = [0u32; 13];
         check(unsafe { GetFileInformationByHandle(h.0, &mut info) })?;
+        Ok((h, info))
+    }
+
+    /// Size, date (Windows file time) and all names of a file with the folders they are in, asked from Windows itself.
+    /// `id` is the record number with its sequence number on top.
+    pub fn links(&self, id: u64) -> io::Result<(u64, u64, Vec<(u32, Vec<u16>)>)> {
+        const HARD_LINKS: u32 = 46;
+        let (h, info) = self.look(id)?;
         let long = |high: u32, low: u32| (high as u64) << 32 | low as u64;
 
         // u64 for the alignment; 1024 names of 255 letters fit, which is the most NTFS allows

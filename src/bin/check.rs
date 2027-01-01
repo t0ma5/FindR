@@ -92,7 +92,10 @@ type List = BTreeMap<Vec<u8>, (u64, u32, bool)>;
 
 fn list(x: &mut Index) -> List {
     x.refresh();
-    x.add_up(&mut Vec::new());
+    // not always: whoever followed the changes has to have the right sums by itself
+    if x.sums_are_old() {
+        x.add_up(&mut Vec::new());
+    }
     (0..x.len())
         .filter(|&i| x.visible.has(i))
         .map(|i| {
@@ -143,6 +146,7 @@ fn live(folder: &str) {
 
     let t = Instant::now();
     let batches = std::cell::Cell::new(0);
+    let full = std::cell::Cell::new(0);
     let mut touched = Vec::new();
     let mut settle = |x: &mut Index, seconds: u64| {
         let end = Instant::now() + Duration::from_secs(seconds);
@@ -151,6 +155,12 @@ fn live(folder: &str) {
                 Event::Changes(_, s) => {
                     batches.set(batches.get() + 1);
                     s.iter().for_each(|s| x.apply(s, &mut touched));
+                    // as the window does it: only what is not known already is added up
+                    x.refresh();
+                    if x.sums_are_old() {
+                        full.set(full.get() + 1);
+                        x.add_up(&mut touched);
+                    }
                 }
                 Event::Failed(_, e) => panic!("{e}"),
                 _ => {}
@@ -161,15 +171,25 @@ fn live(folder: &str) {
     let mut fresh = whole(&start(&drive));
     settle(&mut x, 1);
     let (a, b) = (list(&mut x), list(&mut fresh));
+    println!("folders added up in full {} times", full.get());
     println!("compared after {:.1} s, {} batches, {} and {} names", t.elapsed().as_secs_f64(), batches.get(), a.len(), b.len());
 
     let inside = base.to_str().unwrap().to_lowercase();
     let (mut here, mut wrong, mut elsewhere) = (0, 0, 0);
+    let (mut folders, mut other_sizes) = (0, 0);
     for k in a.keys().chain(b.keys().filter(|k| !a.contains_key(*k))) {
         let name = String::from_utf8_lossy(k);
         let ours = name.to_lowercase().starts_with(&inside);
         here += ours as usize;
         let (p, q) = (a.get(k), b.get(k));
+        if let (Some(p), Some(q)) = (p, q) {
+            folders += p.2 as usize;
+            other_sizes += (p.2 && p.0 != q.0) as usize;
+            if p.0 != q.0 {
+                let what = if p.2 { "folder" } else { "file" };
+                println!("  another size: {what} {name} followed {} fresh {}", p.0, q.0);
+            }
+        }
         let same = if ours { p == q } else { p.map(|v| v.2) == q.map(|v| v.2) };
         if !same {
             if ours {
@@ -204,6 +224,7 @@ fn live(folder: &str) {
         }
     }
     println!("test folder: {here} names in the index, {} on the disk, {wrong} wrong", real + 1);
+    println!("{folders} folders on the drive, {other_sizes} with another size than in a fresh index");
     println!("rest of the drive: {elsewhere} differences (other programs kept working)");
     std::fs::remove_dir_all(&base).unwrap();
     settle(&mut x, 2);
