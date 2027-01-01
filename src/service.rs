@@ -3,11 +3,11 @@
 
 use crate::ntfs::Table;
 use crate::setup;
-use crate::sys::{self, wide, Handle, Pipe, Volume};
+use crate::sys::{self, wide, Changes, Handle, Pipe, Volume};
 use crate::wire;
 use std::ffi::c_void;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -24,6 +24,14 @@ const NAMES: u32 = 0x100 | 0x200 | 0x1000 | 0x2000 | 0x1_0000;
 /// The file table on the disk can lag behind: Windows writes it out some seconds later. So changes from this long
 /// before the reading started are looked at again.
 const LOOK_BACK_SECONDS: u64 = 120;
+
+/// On a drive where nothing changes, the service says so this often. Only by sending it learns that the app has gone.
+const QUIET_MS: u32 = 20_000;
+
+/// Errors of the change journal: it is being deleted, switched off, or the entries asked for are already overwritten.
+const DELETING: i32 = 1178;
+const NO_JOURNAL: i32 = 1179;
+const OVERWRITTEN: i32 = 1181;
 
 fn filetime_now() -> u64 {
     let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
@@ -78,7 +86,7 @@ fn serve(pipe: &Pipe) -> io::Result<()> {
     let step = std::cell::Cell::new("");
     let result = follow(pipe, &drive, &step);
     if let Err(e) = &result {
-        const JOURNAL: [i32; 3] = [1178, 1179, 1181]; // being deleted, switched off, entries already overwritten
+        const JOURNAL: [i32; 3] = [DELETING, NO_JOURNAL, OVERWRITTEN];
         let kind = if e.raw_os_error().is_some_and(|c| JOURNAL.contains(&c)) { wire::AGAIN } else { wire::FAILED };
         let _ = wire::send(pipe, kind, format!("{}: {e}", step.get()).as_bytes());
     }
@@ -89,8 +97,20 @@ fn follow(pipe: &Pipe, drive: &str, step: &std::cell::Cell<&str>) -> io::Result<
     step.set("opening the drive");
     // its own handle: a waiting read would hold up every other call on the same one
     let watch = Volume::open(drive)?;
+    let waiting = Changes::open(drive)?;
+    // before the long reading, so a drive that can have no journal fails at once and not again and again
+    step.set("opening the change journal");
+    let journal = match watch.journal() {
+        Err(e) if e.raw_os_error() == Some(NO_JOURNAL) => {
+            step.set("turning on the change journal");
+            watch.create_journal(32 << 20, 8 << 20)?;
+            // without the number of the error: it must not look like a journal that only has to be read again
+            watch.journal().map_err(|e| io::Error::other(e.to_string()))?
+        }
+        j => j?,
+    };
+    step.set("opening the drive");
     let table = Table::open(drive)?;
-    let journal = watch.journal();
     let since = filetime_now().saturating_sub(LOOK_BACK_SECONDS * 10_000_000);
 
     wire::send(pipe, wire::HEAD, &table.records.to_le_bytes())?;
@@ -102,18 +122,21 @@ fn follow(pipe: &Pipe, drive: &str, step: &std::cell::Cell<&str>) -> io::Result<
     })?;
     send_states(pipe, &table, &torn.into_inner().unwrap())?;
 
-    step.set("opening the change journal");
-    let journal = journal?;
     step.set("reading the change journal");
     let mut buf = vec![0u8; 64 << 10];
-    // from its start: Windows takes only places where an entry begins
-    let mut at = journal.first;
+    // From its start: Windows takes only places where an entry begins. The start is asked again, because the oldest
+    // entries can have gone while the table was read.
+    let now = watch.journal()?;
+    if now.id != journal.id {
+        return Err(io::Error::from_raw_os_error(OVERWRITTEN));
+    }
+    let mut at = now.first;
     let mut records = Vec::new();
     // what happened shortly before and while we were reading
     loop {
-        let n = watch.read_journal(journal.id, at, REASONS, false, &mut buf)?;
+        let n = watch.read_journal(journal.id, at, REASONS, &mut buf)?;
         let next = i64::from_le_bytes(buf[..8].try_into().unwrap());
-        changed(&buf[8..n], since, &mut records);
+        changed(buf.get(8..n).unwrap_or_default(), since, &mut records);
         if next == at {
             break;
         }
@@ -125,10 +148,13 @@ fn follow(pipe: &Pipe, drive: &str, step: &std::cell::Cell<&str>) -> io::Result<
 
     step.set("following changes");
     loop {
-        let n = watch.read_journal(journal.id, at, REASONS, true, &mut buf)?;
+        let Some(n) = waiting.next(journal.id, at, REASONS, QUIET_MS, &mut buf)? else {
+            wire::send(pipe, wire::CHANGES, &[])?;
+            continue;
+        };
         at = i64::from_le_bytes(buf[..8].try_into().unwrap());
         records.clear();
-        changed(&buf[8..n], 0, &mut records);
+        changed(buf.get(8..n).unwrap_or_default(), 0, &mut records);
         send_states(pipe, &table, &records)?;
         // one look at many changes is cheaper than many looks at one
         if n < buf.len() / 2 {
@@ -138,12 +164,18 @@ fn follow(pipe: &Pipe, drive: &str, step: &std::cell::Cell<&str>) -> io::Result<
 }
 
 /// Answers the app until the process ends.
-pub fn run(sid: &str) -> io::Result<()> {
+pub fn run(sid: &str) -> ! {
     let mut first = true;
     loop {
-        let pipe = Pipe::accept(sid, first)?;
-        first = false;
-        std::thread::spawn(move || serve(&pipe));
+        match Pipe::accept(sid, first) {
+            Ok(pipe) => {
+                first = false;
+                let _ = std::thread::Builder::new().spawn(move || serve(&pipe));
+            }
+            // For example another program holds the name of the pipe. A service that gave up here would be gone
+            // until Windows starts again, so it tries again.
+            Err(_) => std::thread::sleep(Duration::from_secs(1)),
+        }
     }
 }
 
@@ -209,6 +241,7 @@ extern "system" {
     fn StartServiceW(s: Handle, n: u32, args: *const *const u16) -> i32;
     fn ControlService(s: Handle, control: u32, status: *mut Status) -> i32;
     fn QueryServiceStatus(s: Handle, status: *mut Status) -> i32;
+    fn QueryServiceStatusEx(s: Handle, level: u32, out: *mut [u32; 9], len: u32, need: *mut u32) -> i32;
     fn DeleteService(s: Handle) -> i32;
     fn CloseServiceHandle(h: Handle) -> i32;
 }
@@ -239,8 +272,7 @@ extern "system" fn service_main(_: u32, _: *const *const u16) {
     let h = unsafe { RegisterServiceCtrlHandlerExW(wide(NAME).as_ptr(), control, null()) };
     STATUS.store(h, Ordering::Relaxed);
     report(RUNNING, 0);
-    let e = run(SID.get().unwrap()).err();
-    report(STOPPED, e.and_then(|e| e.raw_os_error()).unwrap_or(1) as u32);
+    run(SID.get().unwrap())
 }
 
 /// Called by Windows when it starts the service.
@@ -288,10 +320,42 @@ fn manager() -> io::Result<Service> {
     Service::new(unsafe { OpenSCManagerW(null(), null(), 0xF_003F) })
 }
 
-/// `%ProgramFiles%\FindR\findr.exe`: normal programs can't write there, so they can't swap the service.
+/// `findr.exe` in the folder FindR of the program files: normal programs can't write there, so they can't swap the
+/// service.
 pub fn installed_exe() -> PathBuf {
-    let base = std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
-    Path::new(&base).join("FindR").join("findr.exe")
+    static EXE: OnceLock<PathBuf> = OnceLock::new();
+    EXE.get_or_init(|| sys::program_files().join("FindR").join("findr.exe")).clone()
+}
+
+/// The process the service runs in, 0 when it doesn't run. Every user may ask this.
+pub fn process_id() -> io::Result<u32> {
+    const CONNECT: u32 = 1;
+    const QUERY_STATUS: u32 = 4;
+    let m = Service::new(unsafe { OpenSCManagerW(null(), null(), CONNECT) })?;
+    let s = Service::new(unsafe { OpenServiceW(m.0, wide(NAME).as_ptr(), QUERY_STATUS) })?;
+    // the seven numbers of `Status`, then the process
+    let (mut out, mut need) = ([0u32; 9], 0);
+    if unsafe { QueryServiceStatusEx(s.0, 0, &mut out, 36, &mut need) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(out[7])
+}
+
+/// What Windows does when the service ends without being told to.
+#[repr(C)]
+struct Failure {
+    reset_seconds: u32,
+    message: *const u16,
+    command: *const u16,
+    count: u32,
+    actions: *const [u32; 2],
+}
+
+fn configure<T>(s: &Service, level: u32, info: &T) -> io::Result<()> {
+    if unsafe { ChangeServiceConfig2W(s.0, level, (info as *const T).cast()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn valid_sid(sid: &str) -> bool {
@@ -314,13 +378,24 @@ pub fn install(sid: &str) -> io::Result<()> {
     let from = std::env::current_exe()?;
     std::fs::create_dir_all(to.parent().unwrap())?;
     if from != to {
+        // This program lies where the user can write. While it is held open like this, nobody can put another file
+        // in its place, and what is installed are the bytes that were read through this handle.
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_READ: u32 = 1;
+        let mut held = std::fs::OpenOptions::new().read(true).share_mode(SHARE_READ).open(&from)?;
+        let mut program = Vec::new();
+        io::Read::read_to_end(&mut held, &mut program)?;
         // a running program can't be overwritten, but it can be renamed
         let aside = to.with_extension("old");
         let _ = std::fs::remove_file(&aside);
         if to.exists() {
             std::fs::rename(&to, &aside)?;
         }
-        std::fs::copy(&from, &to)?;
+        std::fs::write(&to, &program)?;
+        if std::fs::read(&to)? != program {
+            let _ = std::fs::remove_file(&to);
+            return Err(io::Error::other("the copy of the program is not the same as the program"));
+        }
         let _ = std::fs::remove_file(&aside);
     }
 
@@ -351,11 +426,15 @@ pub fn install(sid: &str) -> io::Result<()> {
     };
     // the service keeps only these two rights of the many that SYSTEM has
     let rights = wide("SeChangeNotifyPrivilege\0SeManageVolumePrivilege\0");
-    let info = rights.as_ptr();
-    unsafe { ChangeServiceConfig2W(s.0, 6, (&info as *const *const u16).cast()) };
+    configure(&s, 6, &rights.as_ptr())?;
     let about = wide("Reads the names, sizes and dates of files for FindR.");
-    let info = about.as_ptr();
-    unsafe { ChangeServiceConfig2W(s.0, 1, (&info as *const *const u16).cast()) };
+    configure(&s, 1, &about.as_ptr())?;
+    // If it ever ends by itself, Windows starts it again after 5 seconds, twice in a day. More often would only
+    // repeat an error that doesn't go away.
+    const RESTART: u32 = 1;
+    let actions = [[RESTART, 5000], [RESTART, 5000], [0, 0]];
+    let failure = Failure { reset_seconds: 86_400, message: null(), command: null(), count: 3, actions: actions.as_ptr() };
+    configure(&s, 2, &failure)?;
 
     if unsafe { StartServiceW(s.0, 0, null()) } == 0 {
         return Err(io::Error::last_os_error());
@@ -365,11 +444,18 @@ pub fn install(sid: &str) -> io::Result<()> {
 
 /// Stops and removes the service and the program. Needs admin rights.
 pub fn uninstall() -> io::Result<()> {
+    const NO_SUCH_SERVICE: i32 = 1060;
     let m = manager()?;
-    let s = Service::new(unsafe { OpenServiceW(m.0, wide(NAME).as_ptr(), ALL) })?;
-    s.stop()?;
-    if unsafe { DeleteService(s.0) } == 0 {
-        return Err(io::Error::last_os_error());
+    match Service::new(unsafe { OpenServiceW(m.0, wide(NAME).as_ptr(), ALL) }) {
+        Ok(s) => {
+            s.stop()?;
+            if unsafe { DeleteService(s.0) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        // an install that broke off half way: the rest still has to go
+        Err(e) if e.raw_os_error() == Some(NO_SUCH_SERVICE) => {}
+        Err(e) => return Err(e),
     }
     setup::unregister();
     let (exe, folder) = (installed_exe(), installed_exe().parent().unwrap().to_path_buf());
@@ -380,8 +466,7 @@ pub fn uninstall() -> io::Result<()> {
         }
         // It runs still, but it can be moved. Left in its place, Windows would delete it at the next start, and with it
         // a FindR that was installed again until then.
-        let windows = std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into());
-        let aside = Path::new(&windows).join("Temp").join(format!("findr-{}-{i}.old", std::process::id()));
+        let aside = sys::windows_folder().join("Temp").join(format!("findr-{}-{i}.old", std::process::id()));
         let moved = std::fs::rename(&file, &aside).is_ok();
         setup::delete_later(if moved { &aside } else { &file });
     }

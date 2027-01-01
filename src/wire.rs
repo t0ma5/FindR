@@ -15,7 +15,8 @@ pub const CHANGES: u8 = 4; // how some files look now
 pub const AGAIN: u8 = 5; // changes were missed, connect again
 pub const FAILED: u8 = 6; // text
 
-const LARGEST: usize = 256 << 20;
+/// Pieces of the table are a few megabytes, changes come 2000 files at a time.
+const LARGEST: usize = 64 << 20;
 
 /// How one file looks now. No names: it is gone.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -112,7 +113,7 @@ pub fn get_piece(b: &[u8]) -> Option<Piece> {
     let mut off = 0u32;
     for _ in 0..names {
         let n = RawName { rec: r.u32()?, parent: r.u32()?, len: r.u16()?, off };
-        off += n.len as u32;
+        off = off.checked_add(n.len as u32)?;
         p.names.push(n);
     }
     p.text = r.bytes(text as usize)?.to_vec();

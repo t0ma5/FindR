@@ -12,6 +12,10 @@ pub const ROOT: u32 = 5;
 pub const NONE: u32 = u32::MAX;
 
 const PIECE: u64 = 4 << 20;
+
+/// NTFS lets the list of the records of one file grow to 256 KB. A damaged or made-up drive can claim any size, and
+/// the service must not ask for that much memory.
+const LIST_MOST: u64 = 1 << 20;
 const READERS: usize = 4;
 
 /// One name of one file. A file with several names (hard links) has several of these.
@@ -139,12 +143,13 @@ fn parse_record(rec: &mut [u8], number: u32, raw: bool, out: &mut Piece) {
     if flags & 1 == 0 {
         return;
     }
+    let base = (u64_at(rec, 0x20).unwrap_or(0) & 0xFFFF_FFFF_FFFF) as u32;
+    // asking again for an extension record alone gives nothing: it is read with the file it belongs to
+    let owner = if base != 0 { base } else { number };
     if raw && fix_sectors(rec) != Some(true) {
-        out.torn.push(number);
+        out.torn.push(owner);
         return;
     }
-    let base = (u64_at(rec, 0x20).unwrap_or(0) & 0xFFFF_FFFF_FFFF) as u32;
-    let owner = if base != 0 { base } else { number };
     let mut mtime = 0u32;
     let mut size = None;
     let whole = attributes(rec, |kind, a| {
@@ -183,7 +188,7 @@ fn parse_record(rec: &mut [u8], number: u32, raw: bool, out: &mut Piece) {
         Some(())
     });
     if whole.is_none() {
-        out.torn.push(number);
+        out.torn.push(owner);
     }
     if base == 0 {
         let dir = if flags & 2 != 0 { DIR } else { 0 };
@@ -268,10 +273,11 @@ fn table_parts(vol: &Volume, first: u64, cluster: u64, rec_size: u64, want: u64)
             } else {
                 let mut r = Vec::new();
                 runs(a, &mut r)?;
-                let size = u64_at(a, 0x30)? as usize;
+                let size = u64_at(a, 0x30)?.min(LIST_MOST) as usize;
                 for (lcn, n) in r {
-                    let mut b = AlignedBuf::new((n * cluster) as usize);
-                    vol.read_at(lcn * cluster, b.get()).ok()?;
+                    let bytes = n.checked_mul(cluster).filter(|&b| b <= LIST_MOST)?;
+                    let mut b = AlignedBuf::new(bytes as usize);
+                    vol.read_at(lcn.checked_mul(cluster)?, b.get()).ok()?;
                     list.extend_from_slice(b.get());
                 }
                 list.truncate(size);
@@ -445,15 +451,17 @@ impl Table {
                     list = resident(a)?.to_vec();
                 } else {
                     runs(a, &mut far)?;
-                    list = vec![0; u64_at(a, 0x30)? as usize];
+                    list = vec![0; u64_at(a, 0x30)?.min(LIST_MOST) as usize];
                 }
             }
             Some(())
         });
         let mut at = 0;
         for (lcn, n) in far {
-            let mut b = AlignedBuf::new((n * self.cluster) as usize);
-            self.vol.read_at(lcn * self.cluster, b.get())?;
+            let place = lcn.checked_mul(self.cluster).ok_or_else(|| bad("list of records is not readable"))?;
+            let bytes = n.checked_mul(self.cluster).filter(|&b| b <= LIST_MOST);
+            let mut b = AlignedBuf::new(bytes.ok_or_else(|| bad("list of records is too long"))? as usize);
+            self.vol.read_at(place, b.get())?;
             let len = b.get().len().min(list.len() - at);
             list[at..at + len].copy_from_slice(&b.get()[..len]);
             at += len;

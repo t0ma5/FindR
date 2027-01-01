@@ -106,6 +106,15 @@ extern "system" {
     fn LocalFree(p: *mut c_void) -> *mut c_void;
     fn OpenFileById(v: Handle, id: *const FileId, access: u32, share: u32, s: *const c_void, flags: u32) -> Handle;
     fn GetFileInformationByHandle(h: Handle, out: *mut [u32; 13]) -> i32;
+    fn GetNamedPipeServerProcessId(pipe: Handle, id: *mut u32) -> i32;
+}
+
+#[repr(C)]
+struct Guid(u32, u16, u16, [u8; 8]);
+
+#[link(name = "shell32", kind = "raw-dylib")]
+extern "system" {
+    fn SHGetKnownFolderPath(id: *const Guid, flags: u32, token: Handle, out: *mut *mut u16) -> i32;
 }
 
 #[repr(C)]
@@ -196,6 +205,34 @@ struct JobLimits {
 #[link(name = "ole32", kind = "raw-dylib")]
 extern "system" {
     fn CoInitializeEx(p: *const c_void, how: u32) -> i32;
+    fn CoTaskMemFree(p: *mut c_void);
+}
+
+/// A folder of Windows, asked from Windows itself: what the environment says can be changed by any program.
+fn known_folder(id: &Guid) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    unsafe {
+        let mut text = null_mut();
+        let code = SHGetKnownFolderPath(id, 0, null_mut(), &mut text);
+        let path = (code == 0 && !text.is_null()).then(|| {
+            let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+            std::ffi::OsString::from_wide(std::slice::from_raw_parts(text, len)).into()
+        });
+        CoTaskMemFree(text.cast());
+        path
+    }
+}
+
+/// Like `C:\Program Files`.
+pub fn program_files() -> std::path::PathBuf {
+    const ID: Guid = Guid(0x905E_63B6, 0xC1BF, 0x494E, [0xB2, 0x9C, 0x65, 0xB7, 0x32, 0xD3, 0xD2, 0x1A]);
+    known_folder(&ID).unwrap_or_else(|| r"C:\Program Files".into())
+}
+
+/// Like `C:\Windows`.
+pub fn windows_folder() -> std::path::PathBuf {
+    const ID: Guid = Guid(0xF38B_F404, 0x1D43, 0x42F2, [0x93, 0x05, 0x67, 0xDE, 0x0B, 0x28, 0xFC, 0x23]);
+    known_folder(&ID).unwrap_or_else(|| r"C:\Windows".into())
 }
 
 /// For threads that use parts of Windows that need it.
@@ -453,14 +490,89 @@ impl Volume {
         Ok(Journal { id: n(0), first: n(1) as i64, next: n(2) as i64 })
     }
 
-    /// FSCTL_READ_USN_JOURNAL. With `wait` it returns when something has changed, not before.
-    pub fn read_journal(&self, id: u64, from: i64, reasons: u32, wait: bool, out: &mut [u8]) -> io::Result<usize> {
-        let mut q = [0u8; 40];
-        q[0..8].copy_from_slice(&from.to_le_bytes());
-        q[8..12].copy_from_slice(&reasons.to_le_bytes());
-        q[24..32].copy_from_slice(&(wait as u64).to_le_bytes());
-        q[32..40].copy_from_slice(&id.to_le_bytes());
-        self.0.control(0x0009_00BB, &q, out)
+    /// FSCTL_CREATE_USN_JOURNAL, for a drive that has none: its largest size, and by how much it grows.
+    pub fn create_journal(&self, most: u64, step: u64) -> io::Result<()> {
+        let q = [most.to_le_bytes(), step.to_le_bytes()].concat();
+        self.0.control(0x0009_00E7, &q, &mut []).map(|_| ())
+    }
+
+    /// FSCTL_READ_USN_JOURNAL: what is there from `from` on, without waiting for more.
+    pub fn read_journal(&self, id: u64, from: i64, reasons: u32, out: &mut [u8]) -> io::Result<usize> {
+        self.0.control(READ_JOURNAL, &journal_question(id, from, reasons, false), out)
+    }
+}
+
+const READ_JOURNAL: u32 = 0x0009_00BB;
+
+fn journal_question(id: u64, from: i64, reasons: u32, wait: bool) -> [u8; 40] {
+    let mut q = [0u8; 40];
+    q[0..8].copy_from_slice(&from.to_le_bytes());
+    q[8..12].copy_from_slice(&reasons.to_le_bytes());
+    q[24..32].copy_from_slice(&(wait as u64).to_le_bytes());
+    q[32..40].copy_from_slice(&id.to_le_bytes());
+    q
+}
+
+/// A volume opened to wait for changes in its journal. The wait can give up after a time, which a plain handle
+/// can't: so the service can look from time to time if the app is still there.
+pub struct Changes {
+    volume: Owned,
+    event: Owned,
+}
+
+impl Changes {
+    /// `drive` is like "C:".
+    pub fn open(drive: &str) -> io::Result<Changes> {
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const SHARE_ALL: u32 = 7;
+        const OPEN_EXISTING: u32 = 3;
+        const OVERLAPPED: u32 = 0x4000_0000;
+        let path = wide(&format!(r"\\.\{drive}"));
+        let h = unsafe { CreateFileW(path.as_ptr(), GENERIC_READ, SHARE_ALL, null(), OPEN_EXISTING, OVERLAPPED, null_mut()) };
+        let volume = Owned::new(h)?;
+        let event = Owned::new(unsafe { CreateEventW(null(), 1, 0, null()) })?;
+        Ok(Changes { volume, event })
+    }
+
+    /// Waits up to `ms` for changes after `from`. None: nothing happened in this time.
+    pub fn next(&self, id: u64, from: i64, reasons: u32, ms: u32, out: &mut [u8]) -> io::Result<Option<usize>> {
+        const PENDING: i32 = 997;
+        const TIMEOUT: i32 = 258;
+        const NOT_YET: i32 = 996;
+        const CANCELLED: i32 = 995;
+        let q = journal_question(id, from, reasons, true);
+        let mut ov = Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: self.event.0 };
+        let mut got = 0u32;
+        let h = self.volume.0;
+        let (len, room) = (q.len() as u32, out.len() as u32);
+        unsafe {
+            if DeviceIoControl(h, READ_JOURNAL, q.as_ptr().cast(), len, out.as_mut_ptr().cast(), room, &mut got, &mut ov) != 0 {
+                return Ok(Some(got as usize));
+            }
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() != Some(PENDING) {
+                return Err(e);
+            }
+            if GetOverlappedResultEx(h, &mut ov, &mut got, ms, 0) != 0 {
+                return Ok(Some(got as usize));
+            }
+            let e = io::Error::last_os_error();
+            if !matches!(e.raw_os_error(), Some(TIMEOUT | NOT_YET)) {
+                return Err(e);
+            }
+            // Windows must let go of `out` and `ov` before we return. A change can still come in right now, and then
+            // it must not get lost.
+            CancelIoEx(h, &mut ov);
+            if GetOverlappedResultEx(h, &mut ov, &mut got, u32::MAX, 0) != 0 {
+                return Ok(Some(got as usize));
+            }
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(CANCELLED) {
+                Ok(None)
+            } else {
+                Err(e)
+            }
+        }
     }
 }
 
@@ -732,7 +844,8 @@ impl Pipe {
             check(ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(), 1, &mut sd, null_mut()))?;
             let sa = SecurityAttributes { len: std::mem::size_of::<SecurityAttributes>() as u32, descriptor: sd, inherit: 0 };
             let open = DUPLEX | if first { FIRST_INSTANCE } else { 0 };
-            let h = CreateNamedPipeW(wide(PIPE).as_ptr(), open, REJECT_REMOTE, 16, 1 << 20, 4096, 0, &sa);
+            // 255: as many as Windows has room for
+            let h = CreateNamedPipeW(wide(PIPE).as_ptr(), open, REJECT_REMOTE, 255, 1 << 20, 4096, 0, &sa);
             let p = Owned::new(h);
             LocalFree(sd);
             let p = p?;
@@ -761,6 +874,13 @@ impl Pipe {
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    /// The process at the other end, for the end that connected.
+    pub fn server_process(&self) -> io::Result<u32> {
+        let mut id = 0;
+        check(unsafe { GetNamedPipeServerProcessId(self.0 .0, &mut id) })?;
+        Ok(id)
     }
 
     pub fn write_all(&self, mut b: &[u8]) -> io::Result<()> {
