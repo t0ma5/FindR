@@ -77,7 +77,7 @@ A plain word also matches the folders above a file. Capital letters and accents 
 
 ## Looking inside files
 
-![FindR searches inside archives: files with "invoice" in their name are found in ZIP, 7z and TAR files](docs/pictures/archives.png)
+![FindR searches inside archives: files with "invoice" in their name are found in a ZIP, 7z, RAR, TAR, TAR.GZ, CAB and ISO file](docs/pictures/archives.png)
 
 Two buttons below the search field. Both are off each time the window opens. Files are opened at that moment, so this takes longer than searching for names. Results come in one by one, and you can cancel.
 
