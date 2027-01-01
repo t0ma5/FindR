@@ -330,6 +330,7 @@ extern "system" {
     pub fn GetTextExtentExPointW(dc: H, s: *const u16, n: i32, max: i32, fit: *mut i32, d: *mut i32, out: *mut Point) -> i32;
     pub fn CreateCompatibleDC(dc: H) -> H;
     pub fn CreateCompatibleBitmap(dc: H, w: i32, h: i32) -> H;
+    pub fn SetViewportOrgEx(dc: H, x: i32, y: i32, old: *mut Point) -> i32;
     pub fn DeleteDC(dc: H) -> i32;
     pub fn BitBlt(dc: H, x: i32, y: i32, w: i32, h: i32, from: H, fx: i32, fy: i32, op: u32) -> i32;
     pub fn AddFontMemResourceEx(p: *const u8, n: u32, r: *const c_void, count: *mut u32) -> H;

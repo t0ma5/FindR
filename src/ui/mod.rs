@@ -87,6 +87,8 @@ struct App {
     list_proc: Cell<Option<Proc>>,
     dpi: Cell<i32>,
     fonts: Cell<Option<Fonts>>,
+    /// The height of a text field with these fonts. 0: not measured yet.
+    field_high: Cell<i32>,
     logo: Cell<H>,
     brushes: [H; 5],
     store: RefCell<Store>,
@@ -153,6 +155,7 @@ thread_local! {
         list_proc: Cell::new(None),
         dpi: Cell::new(96),
         fonts: Cell::new(None),
+        field_high: Cell::new(0),
         logo: Cell::new(null_mut()),
         brushes: [BACK, FORE, QUIET, LINE, SECOND].map(|c| unsafe { CreateSolidBrush(c) }),
         store: RefCell::new(Store::new()),
@@ -393,6 +396,7 @@ impl App {
             button: font(12, 500),
             title: font(14, 600),
         };
+        self.field_high.set(0);
         if let Some(f) = self.fonts.replace(Some(new)) {
             for h in [f.search, f.name, f.name_bold, f.note, f.note_bold, f.label, f.button, f.title] {
                 unsafe { DeleteObject(h) };
@@ -414,6 +418,14 @@ impl App {
     /// As high as a line of its text, because the blinking cursor is as high as that. What sticks out of the field is not
     /// wiped away, and leaves dots behind.
     fn field_height(&self) -> i32 {
+        // asked for with every layout, and the same until the fonts change
+        if self.field_high.get() == 0 {
+            self.field_high.set(self.measure_field());
+        }
+        self.field_high.get()
+    }
+
+    fn measure_field(&self) -> i32 {
         let Some(f) = self.fonts.get() else { return self.dp(24) };
         let mut size = Point::default();
         unsafe {
@@ -1243,12 +1255,23 @@ impl App {
         unsafe { FillRect(dc, &Rect { left, top, right, bottom }, self.brushes[brush]) };
     }
 
-    fn paint(&self, dc: H, r: Rect) {
+    /// The last line changes most often: with every row that is chosen, and while files are read.
+    fn redraw_status(&self) {
+        let r = self.client();
+        let status = Rect { top: r.bottom - self.dp(STATUS), ..r };
+        unsafe { InvalidateRect(self.window.get(), &status, 0) };
+    }
+
+    /// `part`: what has to be drawn anew. Everything may be drawn, but what lies outside is not seen.
+    fn paint(&self, dc: H, r: Rect, part: Rect) {
         let Some(f) = self.fonts.get() else { return };
         let dp = |n| self.dp(n);
         let pen = Pen { dc };
         unsafe { SetBkMode(dc, 1) };
         self.fill(dc, 0, 0, r.right, r.bottom, 0);
+        if part.top >= r.bottom - dp(STATUS) {
+            return self.paint_status(&pen, &f, r);
+        }
         let page = self.page.get();
         if page != Page::Search {
             if page != Page::Ask {
@@ -1264,9 +1287,7 @@ impl App {
             } else {
                 self.paint_question(&pen, &f, r);
             }
-            self.fill(dc, 0, r.bottom - dp(STATUS) - 1, r.right, r.bottom - dp(STATUS), 3);
-            self.paint_note(&pen, &f, r, dp(SIDE));
-            return;
+            return self.paint_status(&pen, &f, r);
         }
         unsafe { DrawIconEx(dc, dp(SIDE), (dp(TOP) - dp(24)) / 2, self.logo.get(), dp(24), dp(24), 0, null_mut(), 3) };
         // three square dots for the menu
@@ -1307,20 +1328,29 @@ impl App {
         if rows == 0 {
             self.paint_empty(&pen, &f, r);
         }
+        self.paint_status(&pen, &f, r);
+    }
 
+    /// The last line of the window, with the line above it.
+    fn paint_status(&self, pen: &Pen, f: &Fonts, r: Rect) {
+        let dp = |n| self.dp(n);
         let top = r.bottom - dp(STATUS);
-        self.fill(dc, 0, top - 1, r.right, top, 3);
+        self.fill(pen.dc, 0, top - 1, r.right, top, 3);
         let mut x = dp(SIDE);
+        if self.page.get() != Page::Search {
+            return self.paint_note(pen, f, r, x);
+        }
         if !self.query.borrow().is_empty() {
+            let rows = self.rows.borrow().len();
             let s = text::results(rows, unsafe { SendMessageW(self.list.get(), 0x1032, 0, 0) } as usize);
             let s = utf16(&s);
-            unsafe { SelectObject(dc, f.note) };
+            unsafe { SelectObject(pen.dc, f.note) };
             let w = pen.width(&s);
             pen.runs(&[(s, f.note, QUIET)], x, w, top, r.bottom);
             x += w + dp(SIDE);
         }
-        x = self.paint_progress(&pen, &f, r, x);
-        self.paint_note(&pen, &f, r, x);
+        x = self.paint_progress(pen, f, r, x);
+        self.paint_note(pen, f, r, x);
     }
 
     /// What there is to tell, at the right of the last row.
@@ -1830,11 +1860,7 @@ impl App {
                 -5 => self.row_menu(false),
                 -109 => self.drag(),
                 // selection
-                -101 | -115 => {
-                    let r = self.client();
-                    let status = Rect { top: r.bottom - self.dp(STATUS), ..r };
-                    InvalidateRect(self.window.get(), &status, 0);
-                }
+                -101 | -115 => self.redraw_status(),
                 _ => {}
             }
         }
@@ -1849,14 +1875,20 @@ impl App {
                     let mut p: Paint = std::mem::zeroed();
                     let dc = BeginPaint(h, &mut p);
                     let r = self.client();
-                    let mem = CreateCompatibleDC(dc);
-                    let bitmap = CreateCompatibleBitmap(dc, r.right, r.bottom);
-                    let old = SelectObject(mem, bitmap);
-                    self.paint(mem, r);
-                    BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, 0x00CC_0020);
-                    SelectObject(mem, old);
-                    DeleteObject(bitmap);
-                    DeleteDC(mem);
+                    // a picture only as large as the part that Windows wants drawn anew, with the same places in it
+                    let part = p.rect;
+                    let (wide, high) = (part.right - part.left, part.bottom - part.top);
+                    if wide > 0 && high > 0 {
+                        let mem = CreateCompatibleDC(dc);
+                        let bitmap = CreateCompatibleBitmap(dc, wide, high);
+                        let old = SelectObject(mem, bitmap);
+                        SetViewportOrgEx(mem, -part.left, -part.top, null_mut());
+                        self.paint(mem, r, part);
+                        BitBlt(dc, part.left, part.top, wide, high, mem, part.left, part.top, 0x00CC_0020);
+                        SelectObject(mem, old);
+                        DeleteObject(bitmap);
+                        DeleteDC(mem);
+                    }
                     EndPaint(h, &p);
                 }
                 0x14 => return Some(1),

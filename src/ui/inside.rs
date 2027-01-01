@@ -313,8 +313,11 @@ impl App {
             };
             *i.merged.borrow_mut() = all;
             self.show_found();
-        } else if any {
+        } else if any && self.rows.borrow().is_empty() {
+            // the middle of the window says if it is still looking
             unsafe { InvalidateRect(self.window.get(), null(), 0) };
+        } else if any {
+            self.redraw_status();
         }
     }
 
@@ -330,8 +333,9 @@ impl App {
         let rows: Vec<Id> = {
             let store = self.store.borrow();
             let there = |id: &Id| {
+                // gone, or in a folder that has gone or is left out now
                 let o = self.outside(*id);
-                !store.drives[o.drive()].is_dead(o.slot())
+                store.drives[o.drive()].visible.has(o.slot())
             };
             let all: Vec<Id> = i.merged.borrow().iter().copied().filter(there).collect();
             all
