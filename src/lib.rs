@@ -5,6 +5,7 @@ pub mod index;
 pub mod ntfs;
 pub mod places;
 pub mod pool;
+pub mod read;
 pub mod save;
 pub mod search;
 pub mod service;
