@@ -395,6 +395,21 @@ impl App {
         }
     }
 
+    /// As high as a line of its text, because the blinking cursor is as high as that. What sticks out of the field is not
+    /// wiped away, and leaves dots behind.
+    fn field_height(&self) -> i32 {
+        let Some(f) = self.fonts.get() else { return self.dp(24) };
+        let mut size = Point::default();
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            let old = SelectObject(dc, f.search);
+            GetTextExtentPoint32W(dc, [b'X' as u16].as_ptr(), 1, &mut size);
+            SelectObject(dc, old);
+            DeleteDC(dc);
+        }
+        size.y.max(self.dp(24))
+    }
+
     fn client(&self) -> Rect {
         let mut r = Rect::default();
         unsafe { GetClientRect(self.window.get(), &mut r) };
@@ -407,7 +422,7 @@ impl App {
             return;
         }
         const NO_ZORDER_NO_ACTIVATE: u32 = 0x14;
-        let high = self.dp(24);
+        let high = self.field_height();
         let left = self.dp(SIDE + 24 + 16);
         let top = self.head() + self.dp(HEAD) + 1;
         let width = r.right - 2 * self.dp(EDGE);
@@ -435,9 +450,10 @@ impl App {
             show(self.inside.field.get(), page == Page::Search && self.inside.documents.get());
             show(self.list.get(), page == Page::Search && rows > 0);
             show(l, matches!(page, Page::Settings | Page::Pick));
-            let y = (self.dp(TOP) - self.dp(24)) / 2;
+            let high = self.field_height();
+            let y = (self.dp(TOP) - high) / 2;
             SetWindowPos(
-                self.pick_field.get(), null_mut(), left, y, r.right - left - self.dp(SIDE), self.dp(24),
+                self.pick_field.get(), null_mut(), left, y, r.right - left - self.dp(SIDE), high,
                 NO_ZORDER_NO_ACTIVATE,
             );
             show(self.pick_field.get(), page == Page::Pick);
