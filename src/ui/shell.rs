@@ -201,7 +201,9 @@ mod tests {
     /// What another program gets when files from two folders are dropped on it.
     #[test]
     fn files_to_drop() {
-        let base = std::env::temp_dir().join(format!("findr-drag-{}", std::process::id()));
+        // the path to it can have short names like RUNNER~1, and Windows hands out the long ones
+        let temp = std::env::temp_dir().canonicalize().unwrap().to_string_lossy().replace(r"\\?\", "");
+        let base = std::path::Path::new(&temp).join(format!("findr-drag-{}", std::process::id()));
         let files = [base.join("one\\a ä.txt"), base.join("two\\b.txt")];
         for f in &files {
             std::fs::create_dir_all(f.parent().unwrap()).unwrap();
