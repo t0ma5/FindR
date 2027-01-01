@@ -3,7 +3,8 @@
 Press a shortcut, type, see matching files and folders at once. Dark, light on memory, Windows ARM64 first.
 The program file is `findr.exe`.
 
-Status (2027-01-01): milestones 0 and 1 are done. The window of milestone 2 works, and has to prove itself in daily use.
+Status (2027-01-01): milestones 0 and 1 are done. Milestones 2 and 3 are built and have to prove themselves in daily use.
+Two parts of milestone 3 are still open: the full right-click menu of Windows, and testing with a screen reader.
 
 ## Why build it
 
@@ -104,6 +105,10 @@ as service (LocalSystem)            as app (normal user)
   lives in Program Files: a service in a folder that normal programs can write to would hand them admin rights.
 - **Updates.** After a change the service reads the file's record again and sends how it looks now, rather than replaying
   events. So missed or doubled events do no harm.
+- **Added folders.** The service has no part in them. The app walks them with the rights of the user and lets Windows tell
+  what changes. Then it lists the changed folders again. If Windows reports too much at once, it walks everything again.
+- **File lists.** The app reads them and looks every 5 seconds if the file has changed.
+- **Limit.** 16 places: drives, added folders and file lists together. A file list counts once for each drive in it.
 - **Index.** Flat arrays: name offset, parent, size, date, flags. Names in one UTF-8 block that also keeps invalid UTF-16
   names. Parents are file record numbers, so renaming or moving a folder changes one entry. Sort orders are made when first used.
 - **Search.** NEON scan over the name block, split over the cores. Upper and lower case
@@ -117,7 +122,7 @@ read, and a journal that has wrapped after a long time off (then read the volume
 
 | Setting | Default |
 |---|---|
-| Shortcut | Ctrl+Space shows the one window, Esc hides it. Changed in the menu, "Change shortcut" |
+| Shortcut | Ctrl+Space shows the one window, Esc hides it. Changed on the Settings page |
 | Run in background | Yes, without a tray icon |
 | Search as you type | Yes, no delay |
 | Empty search | Shows nothing |
@@ -127,18 +132,22 @@ read, and a journal that has wrapped after a long time off (then read the volume
 | Columns | Name, path, size and date modified. Size and date sort largest and newest first |
 | Double click on the path | Opens the folder |
 | Copy path | Without quotes |
-| Rename | Selects the name without the extension |
+| Rename | Selects the name without the extension. Undo is offered for 5 seconds |
+| Delete | To the recycle bin. Asks first for several items |
 | Exclude list | Empty. What is on it is left out before anything is stored |
 | File lists (.efu) | None. Added lists are read and watched, and their files are marked as offline |
-| Mapped and encrypted drives | None. Added ones get a normal folder scan, change watching and an optional daily rescan |
+| USB, network and encrypted drives | None. Added ones get a normal folder scan and change watching |
+| Nightly re-read of added folders | Off. When on, at 3:00. For drives that don't tell when files change |
 
-The settings are one small text file, `%APPDATA%\FindR\settings.txt`. It is the only file the app writes by itself.
+The settings are one small text file, `%APPDATA%\FindR\settings.txt`, with the keys `shortcut`, `exclude`, `folder`, `list`
+and `daily`. It is the only file the app writes by itself. The Settings page changes only the lines of a setting that is
+different and keeps comments. Changes made by hand count when the Settings page is opened.
 
 **Encrypted vault drives:** a stored index would leave the names of files in the vault readable outside it. FindR keeps
-them in memory only and drops them when the vault is locked.
+them in memory only. For a vault that was added under "More places", it drops them when the vault is locked.
 
 **Left out:** tabs, bookmarks, plug-ins, HTTP/FTP servers, a stored index of file contents, thumbnails, list view choices,
-network indexes, run history. ReFS and FAT volumes come later, through the folder scan.
+network indexes, run history. ReFS and FAT volumes are not found by themselves, but can be added as a folder.
 
 ## Search words in version 1
 
@@ -165,12 +174,14 @@ exact. Names with accents get a second, plain copy in the index. Milestone 0 cou
 
 ## Saving results
 
-"Save results" in the menu writes all results, or the selected ones, in the order shown: TXT (paths), CSV (name, path,
-size, date), HTML (a plain page) and EFU, the file list format of Everything. A file is written only when asked for.
+"Save results" in the menu, or Ctrl+S, writes all results in the order shown, or only the selected ones when several are
+selected: TXT (paths), CSV (name, path, size, date), HTML (a plain page) and EFU, the file list format of Everything.
+A file is written only when asked for.
 
 - CSV uses the list separator of the system and marks itself as UTF-8. Otherwise Excel puts it all in one column in many
   languages and breaks letters with accents.
-- If results from an encrypted drive are included, FindR says before saving that their names will be readable outside it.
+- If results from an added folder are included, FindR asks before saving: if that is an encrypted drive, the names will be
+  readable outside it. FindR can't tell which drives are encrypted, so it asks for every added folder.
 - Instead of a text-only view: with a row selected, Ctrl+A and Ctrl+C copy all results as plain text. Same use, no second
   list to build.
 
@@ -213,12 +224,14 @@ Search field at the top, rows with icon, name, path, size and date, result count
 | Ctrl+Enter | Show in folder |
 | Ctrl+Shift+C | Copy full path |
 | F2 | Rename |
-| Delete | To the recycle bin, when a row is selected |
-| Right click, Shift+F10 | Menu |
-| Esc | Hide |
+| Ctrl+Z | Undo the renaming, in the list, while "Undo" is shown |
+| Delete | To the recycle bin, in the list. In the search field it deletes letters |
+| Ctrl+S | Save results |
+| Right click, Shift+F10 | Our own short menu: open, show in folder, copy path, copy, rename, delete |
+| Esc | Hide. On the Settings page: back to the search |
 
 The native list gives screen readers the basics. Testing with a screen reader and filling the gaps is part of milestone 3,
-not an extra.
+not an extra. It is not done yet.
 
 ## Setup or portable
 
@@ -243,8 +256,9 @@ program and run with full rights. Setup is the one for daily use.
    ends with the same index as a fresh read.
 2. **Window.** *Built, in daily test.* Shortcut, search field, list, sorting, open, show in folder, copy. Done when it can replace
    Everything for a day.
-3. **Settings.** Settings page with exclusions, file lists and extra drives, all empty at first and set by hand. Rename,
-   delete, full right-click menu, screen reader, saving results.
+3. **Settings.** *Built, in daily test.* Settings page with exclusions, file lists and extra drives, all empty at first and
+   set by hand. Rename, delete, saving results. *Not done, still open:* the full right-click menu of Windows, and testing
+   with a screen reader.
 4. **Inside files.** Metadata, names in ZIP and RAR, text in documents, then documents in archives. Done when a test folder
    with every file type gives the right hits and FindR's own memory hasn't grown.
 5. **Release.** Setup and portable version, start with Windows, x64 build, README.
@@ -259,5 +273,5 @@ program and run with full rights. Setup is the one for daily use.
 ## Risks
 
 - **Shortcut in use.** Windows gives a shortcut to one program only. If another program already has Ctrl+Space, FindR says
-  so, and another one can be set in the menu.
+  so, and another one can be set on the Settings page.
 - **Unsigned program and service.** Windows may warn at install. A signing certificate matters once others use FindR.

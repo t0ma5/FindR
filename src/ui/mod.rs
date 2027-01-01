@@ -5,17 +5,21 @@
 //! cells of `App` are never kept borrowed while one is made.
 
 mod ffi;
+mod files;
+mod page;
 mod text;
 
 use ffi::*;
-use findr_core::client::{self, Event};
+use findr_core::client::{Event, Place, Stop};
 use findr_core::index::to_utf16;
 use findr_core::search::{marks, Query};
-use findr_core::settings::{self, Shortcut};
+use findr_core::settings::{self, Settings, Shortcut};
 use findr_core::store::{Id, Sort, Store};
 use findr_core::{service, sys};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use page::{Act, Line, Page, Question, Undo};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::mem::ManuallyDrop;
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -37,6 +41,7 @@ const WM_TOOK: u32 = 0x8003;
 
 const TIMER_REFRESH: usize = 1;
 const TIMER_NOTE: usize = 2;
+const TIMER_DRIVES: usize = 7;
 
 // heights and widths for 96 dpi
 const TOP: i32 = 60;
@@ -56,6 +61,7 @@ struct Fonts {
     note_bold: H,
     label: H,
     button: H,
+    title: H,
 }
 
 struct App {
@@ -86,10 +92,27 @@ struct App {
     images: Cell<H>,
     install: Cell<Rect>,
     took: [Cell<usize>; 2],
+    page: Cell<Page>,
+    settings: RefCell<Settings>,
+    /// The places that are read, by where they come from.
+    watching: RefCell<BTreeMap<String, (Place, Stop)>>,
+    gone: RefCell<BTreeSet<String>>,
+    lines: RefCell<Vec<Line>>,
+    lines_list: Cell<H>,
+    lines_proc: Cell<Option<Proc>>,
+    question: RefCell<Option<Question>>,
+    ask_focus: Cell<usize>,
+    ask_buttons: Cell<[Rect; 2]>,
+    undo: RefCell<Option<Undo>>,
+    undo_button: Cell<Rect>,
+    rename: RefCell<Option<files::Rename>>,
+    rename_proc: Cell<Option<Proc>>,
+    held: Cell<bool>,
 }
 
 thread_local! {
-    static APP: App = App {
+    // never dropped: when the program ends Windows stops the threads of the pool first, and waiting for them never ends
+    static APP: ManuallyDrop<App> = ManuallyDrop::new(App {
         window: Cell::new(null_mut()),
         edit: Cell::new(null_mut()),
         list: Cell::new(null_mut()),
@@ -116,7 +139,22 @@ thread_local! {
         images: Cell::new(null_mut()),
         install: Cell::new(Rect { left: 0, top: 0, right: 0, bottom: 0 }),
         took: [Cell::new(0), Cell::new(0)],
-    };
+        page: Cell::new(Page::Search),
+        settings: RefCell::new(settings::load()),
+        watching: RefCell::default(),
+        gone: RefCell::default(),
+        lines: RefCell::default(),
+        lines_list: Cell::new(null_mut()),
+        lines_proc: Cell::new(None),
+        question: RefCell::default(),
+        ask_focus: Cell::new(0),
+        ask_buttons: Cell::default(),
+        undo: RefCell::default(),
+        undo_button: Cell::default(),
+        rename: RefCell::default(),
+        rename_proc: Cell::new(None),
+        held: Cell::new(false),
+    });
 }
 
 /// Text on its way into a Windows call.
@@ -217,6 +255,16 @@ impl Pen {
         self.runs(&[(s, font, color)], x, r.right - x, r.top, r.bottom);
     }
 
+    fn label_width(&self, s: &str, font: H, space: i32) -> i32 {
+        unsafe {
+            SetTextCharacterExtra(self.dc, space);
+            SelectObject(self.dc, font);
+            let w = self.width(&utf16(&s.to_uppercase()));
+            SetTextCharacterExtra(self.dc, 0);
+            w
+        }
+    }
+
     /// Small labels in capitals. Gives the width.
     fn label(&self, s: &str, font: H, color: u32, space: i32, x: i32, top: i32, bottom: i32) -> i32 {
         let s = utf16(&s.to_uppercase());
@@ -268,9 +316,10 @@ impl App {
             note_bold: font(13, 600),
             label: font(11, 500),
             button: font(12, 500),
+            title: font(14, 600),
         };
         if let Some(f) = self.fonts.replace(Some(new)) {
-            for h in [f.search, f.name, f.name_bold, f.note, f.note_bold, f.label, f.button] {
+            for h in [f.search, f.name, f.name_bold, f.note, f.note_bold, f.label, f.button, f.title] {
                 unsafe { DeleteObject(h) };
             }
         }
@@ -311,6 +360,16 @@ impl App {
             let rows = self.rows.borrow().len() as i64 * self.dp(ROW) as i64;
             let high = rows.min(room as i64) as i32;
             SetWindowPos(self.list.get(), null_mut(), self.dp(EDGE), top, width, high, NO_ZORDER_NO_ACTIVATE);
+            let page = self.page.get();
+            let wide = (r.right - 2 * self.dp(EDGE)).min(self.dp(720));
+            let top = self.dp(TOP) + 1;
+            let high = (r.bottom - self.dp(STATUS) - 1 - top).max(0);
+            let l = self.lines_list.get();
+            SetWindowPos(l, null_mut(), (r.right - wide) / 2, top, wide, high, NO_ZORDER_NO_ACTIVATE);
+            let show = |h, on| ShowWindow(h, if on { 8 } else { 0 });
+            show(self.edit.get(), page == Page::Search);
+            show(self.list.get(), page == Page::Search && rows > 0);
+            show(l, page == Page::Settings);
             InvalidateRect(self.window.get(), null(), 0);
         }
         self.fit_column();
@@ -320,8 +379,10 @@ impl App {
     fn fit_column(&self) {
         let mut r = Rect::default();
         unsafe {
-            GetClientRect(self.list.get(), &mut r);
-            SendMessageW(self.list.get(), 0x101E, 0, r.right as isize);
+            for l in [self.list.get(), self.lines_list.get()] {
+                GetClientRect(l, &mut r);
+                SendMessageW(l, 0x101E, 0, r.right as isize);
+            }
         }
     }
 
@@ -359,15 +420,27 @@ impl App {
     fn search(&self, again: bool) {
         let t = Instant::now();
         let q = Query::parse(&self.typed());
-        let kept = if again { self.selected().first().copied() } else { None };
+        let kept = if again { self.selected() } else { Vec::new() };
         let (sort, turned) = self.sort.get();
         let mut rows = self.store.borrow_mut().find(&q, sort);
         if turned {
             rows.reverse();
         }
         let n = rows.len();
-        let at = kept.and_then(|k| rows.iter().position(|r| *r == k));
         *self.query.borrow_mut() = q;
+        if again && *self.rows.borrow() == rows {
+            // the same files: only sizes and dates may be new
+            unsafe { InvalidateRect(self.list.get(), null(), 0) };
+            return;
+        }
+        let was_all = !kept.is_empty() && kept.len() == self.rows.borrow().len();
+        let at = kept.first().and_then(|k| rows.iter().position(|r| r == k));
+        let others: Vec<usize> = if kept.len() > 1 {
+            let kept: HashSet<Id> = kept.into_iter().collect();
+            (0..n).filter(|&i| kept.contains(&rows[i])).collect()
+        } else {
+            Vec::new()
+        };
         *self.rows.borrow_mut() = rows;
         self.took[0].set(t.elapsed().as_micros() as usize);
 
@@ -383,7 +456,11 @@ impl App {
                     SendMessageW(list, 0x1013, 0, 0);
                 }
             }
-            ShowWindow(list, if n > 0 { 8 } else { 0 });
+            if was_all && others.len() == n {
+                self.select(-1, true);
+            } else {
+                others.iter().for_each(|&i| self.select_too(i));
+            }
             InvalidateRect(list, null(), 0);
             InvalidateRect(self.window.get(), null(), 0);
         }
@@ -391,10 +468,22 @@ impl App {
     }
 
     fn select(&self, row: isize, on: bool) {
+        self.select_in(self.list.get(), row, on);
+    }
+
+    fn select_in(&self, list: H, row: isize, on: bool) {
         let mut i: ListItem = unsafe { std::mem::zeroed() };
         i.state = if on { 3 } else { 0 }; // selected and focused
         i.state_mask = 3;
-        unsafe { SendMessageW(self.list.get(), 0x102B, row as usize, &i as *const ListItem as isize) };
+        unsafe { SendMessageW(list, 0x102B, row as usize, &i as *const ListItem as isize) };
+    }
+
+    /// One more row, without moving the focus.
+    fn select_too(&self, row: usize) {
+        let mut i: ListItem = unsafe { std::mem::zeroed() };
+        i.state = 2;
+        i.state_mask = 2;
+        unsafe { SendMessageW(self.list.get(), 0x102B, row, &i as *const ListItem as isize) };
     }
 
     fn selected(&self) -> Vec<Id> {
@@ -428,24 +517,79 @@ impl App {
 
     // ---- what comes from the drives ----
 
+    /// While a menu, a question, a box or the field for a new name is open, the rows stay as they are: what is done
+    /// then must hit what was chosen.
+    fn busy(&self) -> bool {
+        self.held.get() || self.page.get() == Page::Ask || self.rename.borrow().is_some()
+    }
+
+    /// Runs something that waits for the user.
+    fn hold<T>(&self, f: impl FnOnce() -> T) -> T {
+        let before = self.held.replace(true);
+        let r = f();
+        self.held.set(before);
+        self.catch_up();
+        r
+    }
+
+    /// What came in meanwhile.
+    fn catch_up(&self) {
+        unsafe { PostMessageW(self.window.get(), WM_EVENTS, 0, 0) };
+    }
+
     fn take_events(&self) {
+        if self.busy() {
+            return;
+        }
         let events = std::mem::take(&mut *self.events.lock().unwrap());
         let mut changed = false;
         let mut renumbered = false;
+        let mut told = false;
         for e in events {
+            let source = match &e {
+                Event::Put(s, _) | Event::Changes(s, _) | Event::Folders(s, _) | Event::Gone(s) | Event::Failed(s, _) => s,
+                Event::NoService => "",
+            };
+            // a place that was taken away while it still had something to say
+            if !source.is_empty() && !self.watching.borrow().contains_key(source) {
+                continue;
+            }
             match e {
-                Event::Drive(x) => {
-                    self.no_service.set(false);
-                    self.failed.borrow_mut().remove(&x.drive);
+                Event::Put(from, new) => {
+                    if matches!(self.watching.borrow().get(&from), Some((Place::Drive(_), _))) {
+                        self.no_service.set(false);
+                    }
+                    self.failed.borrow_mut().remove(&from);
+                    self.gone.borrow_mut().remove(&from);
                     // rows point into the old drive
                     self.rows.borrow_mut().clear();
                     let mut s = self.store.borrow_mut();
-                    s.put(*x);
+                    if !s.put(&from, new) {
+                        self.failed.borrow_mut().insert(from, text::TOO_MANY.to_string());
+                    }
                     s.warm(self.sort.get().0);
                     renumbered = true;
                 }
+                Event::Gone(from) => {
+                    self.rows.borrow_mut().clear();
+                    self.store.borrow_mut().remove(&from);
+                    self.failed.borrow_mut().remove(&from);
+                    self.gone.borrow_mut().insert(from);
+                    renumbered = true;
+                }
                 Event::Changes(d, states) => {
-                    self.store.borrow_mut().apply(&d, &states);
+                    let again = {
+                        let mut s = self.store.borrow_mut();
+                        s.apply(&d, &states);
+                        s.drives.iter().any(|x| x.source == d && x.read_again)
+                    };
+                    if again {
+                        self.restart_place(&d);
+                    }
+                    changed = true;
+                }
+                Event::Folders(d, folders) => {
+                    self.store.borrow_mut().apply_folders(&d, &folders);
                     changed = true;
                 }
                 Event::NoService => {
@@ -454,10 +598,16 @@ impl App {
                     }
                 }
                 Event::Failed(d, why) => {
-                    self.failed.borrow_mut().insert(d, why);
-                    unsafe { InvalidateRect(self.window.get(), null(), 0) };
+                    let old = self.failed.borrow_mut().insert(d, why.clone());
+                    told |= old != Some(why);
                 }
             }
+        }
+        if self.page.get() == Page::Settings && (renumbered || told) {
+            self.make_lines();
+        }
+        if told {
+            unsafe { InvalidateRect(self.window.get(), null(), 0) };
         }
         let visible = unsafe { IsWindowVisible(self.window.get()) != 0 };
         if changed {
@@ -489,7 +639,7 @@ impl App {
             SendMessageW(self.edit.get(), 0xB1, 0, -1); // select what was typed, so typing replaces it
             ShowWindow(w, if IsIconic(w) != 0 { 9 } else { 5 });
             SetForegroundWindow(w);
-            SetFocus(self.edit.get());
+            self.focus();
             UpdateWindow(w);
             UpdateWindow(self.list.get());
         }
@@ -499,9 +649,13 @@ impl App {
     fn hide(&self) {
         unsafe {
             self.end_capture();
+            self.question.borrow_mut().take();
+            self.go(Page::Search);
+            self.catch_up();
             KillTimer(self.window.get(), TIMER_REFRESH);
             self.refresh.set(false);
             self.note.borrow_mut().clear();
+            self.undo.borrow_mut().take();
             ShowWindow(self.window.get(), 0);
             // the rows are found again when the window opens
             *self.rows.borrow_mut() = Vec::new();
@@ -529,6 +683,7 @@ impl App {
 
     fn say(&self, text: impl Into<String>) {
         *self.note.borrow_mut() = text.into();
+        self.undo.borrow_mut().take();
         unsafe {
             SetTimer(self.window.get(), TIMER_NOTE, 5000, null());
             InvalidateRect(self.window.get(), null(), 0);
@@ -552,7 +707,7 @@ impl App {
             self.capture.set(true);
             *self.note.borrow_mut() = text::press_new(&self.shortcut.get().to_string());
             InvalidateRect(self.window.get(), null(), 0);
-            SetFocus(self.edit.get());
+            self.focus();
         }
     }
 
@@ -589,7 +744,10 @@ impl App {
         self.capture.set(false);
         self.taken.set(false);
         self.shortcut.set(s);
-        match settings::save_shortcut(s) {
+        self.settings.borrow_mut().shortcut = s;
+        self.make_lines();
+        let saved = settings::save(&self.settings.borrow());
+        match saved {
             Ok(()) => self.say(text::new_shortcut(&s.to_string())),
             Err(_) => self.say(text::NOT_SAVED),
         }
@@ -648,7 +806,7 @@ impl App {
                 }
             };
             put(13, &bytes(&text));
-            if files {
+            if files && paths.len() <= 10_000 {
                 // where the list begins, no point, UTF-16
                 let mut drop: Vec<u8> = [20u32, 0, 0, 0, 1].iter().flat_map(|n| n.to_le_bytes()).collect();
                 for p in &paths {
@@ -698,7 +856,7 @@ impl App {
             };
             SetMenuInfo(m, &info);
             const RETURN_IT: u32 = 0x100;
-            let n = TrackPopupMenu(m, RETURN_IT | 2, x, y, 0, self.window.get(), null());
+            let n = self.hold(|| TrackPopupMenu(m, RETURN_IT | 2, x, y, 0, self.window.get(), null()));
             DestroyMenu(m);
             n as usize
         }
@@ -752,7 +910,7 @@ impl App {
                 (s[2], on(Sort::Size)),
                 (s[3], on(Sort::Date)),
                 ("", false),
-                (text::CHANGE_SHORTCUT, false),
+                (text::SAVE_RESULTS, false),
                 (text::SETTINGS, false),
                 (text::QUIT, false),
             ],
@@ -761,30 +919,39 @@ impl App {
         );
         match n {
             1..=4 => self.set_sort([Sort::Name, Sort::Path, Sort::Size, Sort::Date][n - 1]),
-            6 => self.start_capture(),
-            7 => {
-                if settings::create(self.shortcut.get()).is_err() {
-                    return self.say(text::NOT_SAVED);
-                }
-                let f = wide(&settings::file().to_string_lossy());
-                unsafe { ShellExecuteW(self.window.get(), null(), f.as_ptr(), null(), null(), 1) };
-            }
+            6 => self.save_results(),
+            7 => self.go(Page::Settings),
             8 => unsafe { PostQuitMessage(0) },
             _ => {}
         }
     }
 
-    fn row_menu(&self) {
+    fn row_menu(&self, by_key: bool) {
         if self.selected().is_empty() {
             return;
         }
         let mut p = Point::default();
         unsafe { GetCursorPos(&mut p) };
-        match self.menu(&[(text::OPEN, false), (text::SHOW, false), (text::COPY_PATH, false), (text::COPY, false)], p.x, p.y) {
+        if by_key {
+            // below the chosen row, where its name begins
+            let list = self.list.get();
+            let (mut r, mut at) = (Rect::default(), Rect::default());
+            unsafe {
+                let row = SendMessageW(list, 0x100C, usize::MAX, 2);
+                SendMessageW(list, 0x1013, row as usize, 0);
+                SendMessageW(list, 0x100E, row as usize, &mut r as *mut Rect as isize);
+                GetWindowRect(list, &mut at);
+            }
+            p = Point { x: at.left + self.columns(self.list_width())[0].0, y: at.top + r.bottom };
+        }
+        let entries = [text::OPEN, text::SHOW, text::COPY_PATH, text::COPY, text::RENAME, text::DELETE];
+        match self.menu(&entries.map(|e| (e, false)), p.x, p.y) {
             1 => self.open(),
             2 => self.show_in_folder(),
             3 => self.copy(false),
             4 => self.copy(true),
+            5 => self.start_rename(),
+            6 => self.delete(),
             _ => {}
         }
     }
@@ -801,6 +968,21 @@ impl App {
         let pen = Pen { dc };
         unsafe { SetBkMode(dc, 1) };
         self.fill(dc, 0, 0, r.right, r.bottom, 0);
+        let page = self.page.get();
+        if page != Page::Search {
+            if page == Page::Settings {
+                let arrow = Rect { left: dp(SIDE), top: 0, right: dp(SIDE + 24), bottom: dp(TOP) };
+                pen.plain("\u{2190}", f.search, FORE, arrow);
+                let space = self.dpi.get() * 21 / 960; // 0.15 of the letter height
+                pen.label(text::SETTINGS, f.title, FORE, space, dp(SIDE + 24 + 16), 0, dp(TOP));
+                self.fill(dc, 0, dp(TOP), r.right, dp(TOP) + 1, 3);
+            } else {
+                self.paint_question(&pen, &f, r);
+            }
+            self.fill(dc, 0, r.bottom - dp(STATUS) - 1, r.right, r.bottom - dp(STATUS), 3);
+            self.paint_note(&pen, &f, r, dp(SIDE));
+            return;
+        }
         unsafe { DrawIconEx(dc, dp(SIDE), (dp(TOP) - dp(24)) / 2, self.logo.get(), dp(24), dp(24), 0, null_mut(), 3) };
         // three square dots for the menu
         let dot = dp(3);
@@ -851,6 +1033,21 @@ impl App {
             pen.runs(&[(s, f.note, QUIET)], x, w, top, r.bottom);
             x += w + dp(SIDE);
         }
+        self.paint_note(&pen, &f, r, x);
+    }
+
+    /// What there is to tell, at the right of the last row.
+    fn paint_note(&self, pen: &Pen, f: &Fonts, r: Rect, x: i32) {
+        let dp = |n| self.dp(n);
+        let top = r.bottom - dp(STATUS);
+        let mut right = r.right - dp(SIDE);
+        self.undo_button.set(Rect::default());
+        if self.undo.borrow().is_some() {
+            let w = pen.label_width(text::UNDO, f.button, dp(1));
+            pen.label(text::UNDO, f.button, FORE, dp(1), right - w, top, r.bottom);
+            self.undo_button.set(Rect { left: right - w - dp(8), top, right: r.right, bottom: r.bottom });
+            right -= w + dp(16);
+        }
         let note = self.note.borrow();
         let failed = self.failed.borrow();
         let (s, color) = if !note.is_empty() {
@@ -862,7 +1059,7 @@ impl App {
         } else {
             return;
         };
-        pen.right(&s, f.note, color, Rect { left: x, top, right: r.right - dp(SIDE), bottom: r.bottom });
+        pen.right(&s, f.note, color, Rect { left: x, top, right, bottom: r.bottom });
     }
 
     fn paint_empty(&self, pen: &Pen, f: &Fonts, r: Rect) {
@@ -929,7 +1126,7 @@ impl App {
         let dir = x.is_dir(i);
         let name = String::from_utf8_lossy(x.names.get(i)).into_owned();
         let folder = String::from_utf8_lossy(&x.folder(i)).into_owned();
-        let (size, date) = (x.size(i), x.mtime[i]);
+        let (size, date, offline) = (x.size(i), x.mtime[i], x.offline);
         drop(store);
 
         let image = self.icon(&name, dir);
@@ -946,7 +1143,10 @@ impl App {
         let q = self.query.borrow();
         let n = split(&name, &q, [f.name, f.name_bold], [FORE, FORE]);
         pen.runs(&n, at(0).left, at(0).right - at(0).left, r.top, line);
-        let p = split(&folder, &q, [f.note, f.note_bold], [QUIET, FORE]);
+        let mut p = split(&folder, &q, [f.note, f.note_bold], [QUIET, FORE]);
+        if offline {
+            p.insert(0, (utf16(text::OFFLINE), f.note, FORE));
+        }
         pen.runs(&p, at(1).left, at(1).right - at(1).left, r.top, line);
         if !dir {
             pen.right(&text::size(size), f.note, QUIET, at(2));
@@ -993,6 +1193,10 @@ impl App {
             0x43 if ctrl && shift => self.copy(false),
             0x43 if ctrl && in_list => self.copy(true),
             0x41 if ctrl && in_list => self.select(-1, true),
+            0x53 if ctrl => self.save_results(),
+            0x71 => self.start_rename(),
+            0x2E if in_list => self.delete(),
+            0x5A if ctrl && in_list => self.undo(),
             0x09 => unsafe {
                 SetFocus(if in_list { self.edit.get() } else { list });
             },
@@ -1034,6 +1238,11 @@ impl App {
     /// For both the field and the list. None: Windows does the rest.
     fn child_message(&self, m: u32, w: usize, l: isize, in_list: bool) -> Option<isize> {
         match m {
+            // the menu key and Shift+F10, not the mouse
+            0x7B if l == -1 && !self.capture.get() => {
+                self.row_menu(true);
+                Some(0)
+            }
             // key down, also with Alt
             0x100 | 0x104 if self.capture.get() => {
                 self.captured(w as u32);
@@ -1060,6 +1269,44 @@ impl App {
     }
 
     // ---- the window ----
+
+    /// Dark, one column, no flicker.
+    fn dress_list(&self, list: H) {
+        unsafe {
+            AllowDarkModeForWindow(list, 1);
+            SetWindowTheme(list, wide("DarkMode_Explorer").as_ptr(), null());
+            SendMessageW(list, 0x1036, 0x1_0020, 0x1_0020); // whole rows, drawn without flicker
+            SendMessageW(list, 0x1001, 0, BACK as isize);
+            SendMessageW(list, 0x1026, 0, BACK as isize);
+            let c = Column { mask: 2, width: 100, ..Default::default() };
+            SendMessageW(list, 0x1061, 0, &c as *const Column as isize);
+        }
+    }
+
+    /// Keys on the settings page. None: Windows does the rest.
+    fn lines_message(&self, m: u32, w: usize) -> Option<isize> {
+        if m != 0x100 && m != 0x104 && m != 0x102 {
+            return None;
+        }
+        if self.capture.get() && m != 0x102 {
+            self.captured(w as u32);
+            return Some(0);
+        }
+        let row = unsafe { SendMessageW(self.lines_list.get(), 0x100C, usize::MAX, 2) };
+        let can_go = matches!(
+            self.lines.borrow().get(row as usize).map(|l| l.act()),
+            Some(Act::RemoveExclude(_) | Act::RemoveFolder(_) | Act::RemoveList(_))
+        );
+        match (m, w) {
+            (0x102, _) => {}
+            (_, 0x1B) => self.go(Page::Search),
+            (_, 0x0D | 0x20) => self.press_line(row),
+            (_, 0x2E) if can_go => self.press_line(row),
+            (_, 0x5A) if down(0x11) => self.undo(),
+            _ => return None,
+        }
+        Some(0)
+    }
 
     fn create(&self, w: H) {
         self.window.set(w);
@@ -1088,32 +1335,23 @@ impl App {
             let list =
                 CreateWindowExW(0, wide("SysListView32").as_ptr(), null(), LIST, 0, 0, 0, 0, w, 2 as H, instance, null());
             self.list.set(list);
-            AllowDarkModeForWindow(list, 1);
-            SetWindowTheme(list, wide("DarkMode_Explorer").as_ptr(), null());
-            SendMessageW(list, 0x1036, 0x1_0020, 0x1_0020); // whole rows, drawn without flicker
-            SendMessageW(list, 0x1001, 0, BACK as isize);
-            SendMessageW(list, 0x1026, 0, BACK as isize);
-            let c = Column { mask: 2, width: 100, ..Default::default() };
-            SendMessageW(list, 0x1061, 0, &c as *const Column as isize);
+            self.dress_list(list);
             let p = SetWindowLongPtrW(list, -4, list_proc as *const () as isize);
             self.list_proc.set(Some(std::mem::transmute::<isize, Proc>(p)));
+
+            const ONE_AT_A_TIME: u32 = 4;
+            let lines = CreateWindowExW(
+                0, wide("SysListView32").as_ptr(), null(), LIST | ONE_AT_A_TIME, 0, 0, 0, 0, w, 3 as H, instance, null(),
+            );
+            self.lines_list.set(lines);
+            self.dress_list(lines);
+            let p = SetWindowLongPtrW(lines, -4, lines_proc as *const () as isize);
+            self.lines_proc.set(Some(std::mem::transmute::<isize, Proc>(p)));
         }
-        let s = settings::load();
-        self.shortcut.set(s.shortcut);
-        self.taken.set(!self.register(s.shortcut));
-        for d in sys::ntfs_drives() {
-            let (events, to) = (self.events.clone(), w as usize);
-            client::watch(d, s.exclude.clone(), move |e| {
-                let first = {
-                    let mut q = events.lock().unwrap();
-                    q.push(e);
-                    q.len() == 1
-                };
-                if first {
-                    unsafe { PostMessageW(to as H, WM_EVENTS, 0, 0) };
-                }
-            });
-        }
+        let s = self.settings.borrow().shortcut;
+        self.shortcut.set(s);
+        self.taken.set(!self.register(s));
+        self.sync_places(false);
     }
 
     fn hit(&self, l: isize) -> isize {
@@ -1126,14 +1364,31 @@ impl App {
             _ if p.y < e => 12 + side,             // top, and its corners
             _ if p.y >= r.bottom - e => 15 + side, // bottom
             1 | 2 => 9 + side,                     // left, right
-            _ if p.y < self.dp(TOP) && p.x < r.right - self.dp(MENU) => 2, // empty space moves the window
+            _ if p.y < self.dp(TOP) => match self.page.get() {
+                // empty space moves the window
+                Page::Search if p.x < r.right - self.dp(MENU) => 2,
+                Page::Settings if p.x >= self.dp(SIDE + 24 + 16) => 2,
+                Page::Ask => 2,
+                _ => 1,
+            },
             _ => 1,
         }
     }
 
     fn click(&self, x: i32, y: i32) {
         let r = self.client();
-        if y < self.dp(TOP) {
+        if inside(&self.undo_button.get(), x, y) {
+            self.undo();
+        } else if self.page.get() == Page::Settings {
+            if y < self.dp(TOP) && x < self.dp(SIDE + 24 + 16) {
+                self.go(Page::Search);
+            }
+        } else if self.page.get() == Page::Ask {
+            let b = self.ask_buttons.get();
+            if let Some(i) = b.iter().position(|b| inside(b, x, y)) {
+                self.answer(i);
+            }
+        } else if y < self.dp(TOP) {
             if x >= r.right - self.dp(MENU) {
                 let mut w = Rect::default();
                 unsafe { GetWindowRect(self.window.get(), &mut w) };
@@ -1149,13 +1404,32 @@ impl App {
         } else if inside(&self.install.get(), x, y) {
             self.install_service();
         }
-        unsafe { SetFocus(self.edit.get()) };
+        self.focus();
     }
 
     fn notify(&self, l: isize) {
         // SAFETY: Windows gives a pointer to the structure that belongs to the code
         unsafe {
             let n = &*(l as *const Notify);
+            if n.hwnd == self.lines_list.get() {
+                match n.code {
+                    -177 => {
+                        let d = &mut *(l as *mut NotifyText);
+                        if d.item.mask & 1 != 0 && d.item.text_max > 0 {
+                            let mut t = utf16(&self.line_text(d.item.item as usize));
+                            t.truncate(d.item.text_max as usize - 1);
+                            t.push(0);
+                            std::ptr::copy_nonoverlapping(t.as_ptr(), d.item.text, t.len());
+                        }
+                    }
+                    -2 => {
+                        let row = (*(l as *const NotifyItem)).item;
+                        self.press_line(row as isize);
+                    }
+                    _ => {}
+                }
+                return;
+            }
             if n.hwnd != self.list.get() {
                 return;
             }
@@ -1192,7 +1466,7 @@ impl App {
                         }
                     }
                 }
-                -5 => self.row_menu(),
+                -5 => self.row_menu(false),
                 // selection
                 -101 | -115 => {
                     let r = self.client();
@@ -1228,7 +1502,7 @@ impl App {
                 // becomes active
                 0x06 if w & 0xFFFF != 0 && !self.edit.get().is_null() => {
                     if GetFocus() != self.list.get() {
-                        SetFocus(self.edit.get());
+                        self.focus();
                     }
                 }
                 0x24 => {
@@ -1236,8 +1510,10 @@ impl App {
                     i.min_track = Point { x: self.dp(640), y: self.dp(320) };
                 }
                 0x2B if (*(l as *const DrawItem)).kind == OF_A_MENU => self.paint_entry(&*(l as *const DrawItem)),
+                0x2B if (*(l as *const DrawItem)).hwnd == self.lines_list.get() => self.paint_line(&*(l as *const DrawItem)),
                 0x2B => self.paint_row(&*(l as *const DrawItem)),
                 0x2C if (*(l as *const MeasureItem)).kind == OF_A_MENU => self.measure_entry(&mut *(l as *mut MeasureItem)),
+                0x2C if (*(l as *const MeasureItem)).id == 3 => (*(l as *mut MeasureItem)).height = self.line_height(),
                 0x2C => (*(l as *mut MeasureItem)).height = self.dp(ROW) as u32,
                 // a menu of ours has opened, `l` is its window: square corners and a thin line like the rest
                 0x121 if w == 2 => square(l as H),
@@ -1248,6 +1524,17 @@ impl App {
                 // the frame would be drawn light for a moment when the window loses the focus
                 0x86 => return Some(DefWindowProcW(h, m, w, -1)),
                 0x111 if l as H == self.edit.get() && w >> 16 == 0x300 => self.search(false),
+                0x113 if matches!(w, TIMER_REFRESH | TIMER_DRIVES) && self.busy() => {}
+                0x113 if w == TIMER_DRIVES => {
+                    KillTimer(h, TIMER_DRIVES);
+                    self.sync_places(false);
+                }
+                // drives come and go
+                0x219 => {
+                    SetTimer(h, TIMER_DRIVES, 1000, null());
+                    return Some(1);
+                }
+                0x100 if self.page.get() == Page::Ask => self.ask_key(w as u32),
                 0x113 if w == TIMER_REFRESH => {
                     KillTimer(h, TIMER_REFRESH);
                     self.refresh.set(false);
@@ -1256,6 +1543,7 @@ impl App {
                 0x113 if w == TIMER_NOTE => {
                     KillTimer(h, TIMER_NOTE);
                     if !self.capture.get() {
+                        self.undo.borrow_mut().take();
                         self.note.borrow_mut().clear();
                         InvalidateRect(h, null(), 0);
                     }
@@ -1305,11 +1593,23 @@ unsafe extern "system" fn edit_proc(h: H, m: u32, w: usize, l: isize) -> isize {
 }
 
 unsafe extern "system" fn list_proc(h: H, m: u32, w: usize, l: isize) -> isize {
+    // the field for a new name lies in the list
+    if m == 0x133 {
+        return window_proc(h, m, w, l);
+    }
+    if matches!(m, 0x115 | 0x20A) {
+        APP.with(|a| a.end_rename(false));
+    }
     // the field hands on up and down by sending them here: those go straight to the list
     let (r, old) = APP.with(|a| {
         let ours = GetFocus() == h;
         (if ours { a.child_message(m, w, l, true) } else { None }, a.list_proc.get().unwrap())
     });
+    r.unwrap_or_else(|| CallWindowProcW(old, h, m, w, l))
+}
+
+unsafe extern "system" fn lines_proc(h: H, m: u32, w: usize, l: isize) -> isize {
+    let (r, old) = APP.with(|a| (a.lines_message(m, w), a.lines_proc.get().unwrap()));
     r.unwrap_or_else(|| CallWindowProcW(old, h, m, w, l))
 }
 

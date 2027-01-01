@@ -3,7 +3,9 @@
 pub mod client;
 pub mod index;
 pub mod ntfs;
+pub mod places;
 pub mod pool;
+pub mod save;
 pub mod search;
 pub mod service;
 pub mod settings;

@@ -18,15 +18,106 @@ pub const OPEN: &str = "Open";
 pub const SHOW: &str = "Show in folder";
 pub const COPY_PATH: &str = "Copy path";
 pub const COPY: &str = "Copy";
+pub const RENAME: &str = "Rename";
+pub const DELETE: &str = "Delete";
+pub const SAVE: &str = "Save";
+pub const CANCEL: &str = "Cancel";
+pub const UNDO: &str = "Undo";
+pub const OFFLINE: &str = "Offline · ";
 pub const SORT: [&str; 4] = ["Sort by name", "Sort by path", "Sort by size", "Sort by date"];
-pub const CHANGE_SHORTCUT: &str = "Change shortcut";
-pub const SETTINGS: &str = "Open settings file";
+pub const SAVE_RESULTS: &str = "Save results";
+pub const SETTINGS: &str = "Settings";
 pub const QUIT: &str = "Quit FindR";
 
 pub const COPIED: &str = "Path copied";
 pub const COPIED_FILES: &str = "Copied";
 pub const GONE: &str = "It is no longer there";
 pub const NOT_OPENED: &str = "It could not be opened";
+pub const RENAMED: &str = "Renamed";
+pub const NOT_RENAMED: &str = "It could not be renamed";
+pub const EXISTS: &str = "There is already something with this name";
+pub const NOT_ALLOWED: &str = "Windows doesn't allow changes here";
+pub const IN_USE: &str = "Another program is using it";
+pub const BAD_NAME: &str = "A name can't be empty or have any of these: \\ / : * ? \" < > |";
+pub const ONLY_A_LIST: &str = "This comes from a file list, so it can't be changed here";
+pub const WHOLE_DRIVE: &str = "This doesn't work for a whole drive";
+pub const DELETE_TEXT: &str = "You can get them back from there. Folders go with everything in them.";
+pub const NOT_DELETED: &str = "Not everything could be deleted";
+pub const NOTHING_TO_SAVE: &str = "There are no results to save";
+pub const NOT_WRITTEN: &str = "The file could not be written";
+pub const SAVE_ANYWAY: &str = "Save these names?";
+pub const SAVE_NAME: &str = "FindR results";
+/// In the order of `save::Kind::ALL`.
+pub const SAVE_KINDS: &str =
+    "Text, paths only (*.txt)|*.txt|Table for Excel (*.csv)|*.csv|Web page (*.html)|*.html|File list (*.efu)|*.efu";
+pub const ALREADY: &str = "This is already searched or on the list";
+pub const NOT_CONNECTED: &str = "Not connected";
+pub const READING_IT: &str = "Being read";
+pub const TOO_MANY: &str = "too many places, 16 is the most";
+
+pub mod settings {
+    pub const KEYS: &str = "Keys";
+    pub const SHORTCUT: &str = "Shortcut that opens FindR";
+    pub const LEFT_OUT: &str = "Left out";
+    pub const ADD_EXCLUDE: &str = "Leave out a folder";
+    pub const ADD_EXCLUDE_NOTE: &str = "It is not found, with everything in it. Saves memory, too";
+    pub const CHOOSE_EXCLUDE: &str = "Which folder should not be found?";
+    pub const PLACES: &str = "More places";
+    pub const ADD_FOLDER: &str = "Add a folder or drive";
+    pub const ADD_FOLDER_NOTE: &str = "On USB, network or encrypted drives. Built-in NTFS drives are searched anyway";
+    pub const CHOOSE_FOLDER: &str = "Which folder or drive should be searched, too?";
+    pub const DAILY: &str = "Read them again every night";
+    pub const DAILY_NOTE: &str = "At 3:00. For drives that don't tell when files change";
+    pub const LISTS: &str = "File lists";
+    pub const ADD_LIST: &str = "Add a file list";
+    pub const ADD_LIST_NOTE: &str = "An .efu file from Everything or FindR, for drives that are not connected";
+    pub const LIST_KINDS: &str = "File list (*.efu)|*.efu";
+    pub const MORE: &str = "By hand";
+    pub const FILE: &str = "Open settings file";
+    pub const FILE_NOTE: &str = "What you change in it counts when this page is opened again";
+    pub const ABOUT: &str = "About";
+    pub const UPDATES: &str = "Check for updates";
+    pub const SOURCE: &str = "Source code on GitHub";
+    pub const REMOVE: &str = "Remove";
+    pub const ON: &str = "on";
+    pub const OFF: &str = "off";
+
+    pub fn updates_note(version: &str) -> String {
+        format!("Running version {version}. Click to see the latest release")
+    }
+}
+
+pub fn names(n: usize) -> String {
+    if n == 1 { "1 name".to_string() } else { format!("{} names", number(n)) }
+}
+pub fn cant_read(why: &str) -> String {
+    format!("Can't be read ({why})")
+}
+pub fn removed(what: &str) -> String {
+    format!("Removed: {what}")
+}
+pub fn delete_many(n: usize) -> String {
+    format!("Move {} items to the recycle bin?", number(n))
+}
+pub fn deleted(n: usize) -> String {
+    if n == 1 { "Moved to the recycle bin".to_string() } else { format!("{} items moved to the recycle bin", number(n)) }
+}
+pub fn saved(n: usize) -> String {
+    format!("Saved, {}", names(n))
+}
+pub fn save_private(places: &str) -> String {
+    format!("Some are from {places}. If that is an encrypted drive, everyone who has the saved file can read them.")
+}
+
+/// For saved files: a form that sorts and that Excel reads as a date.
+pub fn sortable_date(seconds: u32) -> String {
+    if seconds == 0 {
+        return String::new();
+    }
+    let t = local(seconds);
+    format!("{}-{:02}-{:02} {:02}:{:02}:{:02}", t.year, t.month, t.day, t.hour, t.minute, t.second)
+}
+
 pub const NOT_SAVED: &str = "The settings could not be saved";
 
 pub fn press_new(old: &str) -> String {
@@ -36,7 +127,7 @@ pub fn new_shortcut(s: &str) -> String {
     format!("FindR now opens with {s}")
 }
 pub fn taken(s: &str) -> String {
-    format!("{s} is used by another program. Choose other keys in the menu.")
+    format!("{s} is used by another program. Choose other keys in the settings.")
 }
 pub fn not_usable() -> String {
     "Use Ctrl, Alt or the Windows key with another key".to_string()

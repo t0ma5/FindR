@@ -5,6 +5,7 @@
 //! clears them away. All slots of one file lie next to each other.
 
 use crate::ntfs::{RawVolume, DIR, LIVE, NONE, ROOT};
+use crate::places::Entry;
 use crate::sys;
 use crate::wire::State;
 
@@ -86,7 +87,12 @@ impl Names {
 }
 
 pub struct Index {
+    /// What paths begin with: "C:" or "\\\\server\\share".
     pub drive: String,
+    /// Where this comes from: a drive, a folder or a file list.
+    pub source: String,
+    /// From a file list: the files themselves may be out of reach.
+    pub offline: bool,
     pub names: Names,
     /// Plain copies of the names that have letters outside ASCII, and which slots they belong to.
     pub plain: Names,
@@ -112,6 +118,8 @@ pub struct Index {
     stale: bool,
     /// Records of folders the user doesn't want, and the folders in them.
     excluded: Bits,
+    /// The ones among them that the user named.
+    named: Vec<u32>,
     /// A folder came out of an excluded one: what is in it is not known.
     pub read_again: bool,
 }
@@ -170,6 +178,8 @@ impl Index {
     fn empty(drive: &str, records: usize, n: usize, bytes: usize) -> Index {
         Index {
             drive: drive.to_string(),
+            source: drive.to_string(),
+            offline: false,
             names: Names::with_capacity(bytes, n),
             plain: Names::with_capacity(0, 0),
             plain_slot: Vec::new(),
@@ -187,6 +197,7 @@ impl Index {
             reached: Bits::default(),
             stale: true,
             excluded: Bits::default(),
+            named: Vec::new(),
             read_again: false,
         }
     }
@@ -199,6 +210,7 @@ impl Index {
         let wanted = |r: u32| flags(r) & LIVE != 0 && (r >= FIRST_USER || r == ROOT);
 
         let mut excluded = Bits::default();
+        let mut named = Vec::new();
         let here: Vec<_> = exclude
             .iter()
             .filter_map(|p| p.trim_end_matches('\\').split_once('\\'))
@@ -221,6 +233,7 @@ impl Index {
                 });
                 if let Some(r) = end {
                     excluded.add(r as usize);
+                    named.push(r);
                 }
             }
             for n in &dirs {
@@ -248,6 +261,7 @@ impl Index {
         let bytes = order.iter().map(|&i| raw.names[i as usize].len as usize + 1).sum();
         let mut x = Index::empty(drive, records, order.len(), bytes);
         x.excluded = excluded;
+        x.named = named;
         let mut tmp = (Vec::new(), Vec::new());
         for &i in &order {
             let n = &raw.names[i as usize];
@@ -333,6 +347,7 @@ impl Index {
             self.excluded.add(rec as usize);
         } else if was_excluded {
             // an excluded folder itself lies in a wanted one and stays out; one that was moved out is new to us
+            self.read_again |= !self.named.contains(&rec);
             return;
         }
 
@@ -364,6 +379,48 @@ impl Index {
         for (p, n) in keep {
             touched.push(self.len() as u32);
             self.append(rec, *p, n, s.dir, s.size, s.mtime, &mut tmp);
+        }
+    }
+
+    /// Takes over what a folder holds now. For places without file record numbers of their own.
+    pub fn apply_folder(&mut self, below: &[Vec<u8>], entries: &[Entry], touched: &mut Vec<u32>) {
+        let mut at = ROOT;
+        for name in below {
+            let hit = (0..self.len()).find(|&i| {
+                self.parent[i] == at && self.dirs.has(i) && !self.dead.has(i) && self.names.get(i) == &name[..]
+            });
+            let Some(i) = hit else { return };
+            at = self.rec[i];
+        }
+        let mut old: std::collections::HashMap<Vec<u8>, (u32, bool)> = (0..self.len())
+            .filter(|&i| self.parent[i] == at && self.rec[i] != ROOT && !self.dead.has(i))
+            .map(|i| (self.names.get(i).to_vec(), (self.rec[i], self.dirs.has(i))))
+            .collect();
+        for e in entries {
+            let rec = match old.remove(&e.name) {
+                Some((rec, dir)) if dir == e.dir => rec,
+                Some((rec, _)) => {
+                    self.forget(rec, touched);
+                    self.by_rec.len() as u32
+                }
+                None => self.by_rec.len() as u32,
+            };
+            let names = vec![(at, e.name.clone())];
+            self.apply(&State { rec, dir: e.dir, size: e.size, mtime: e.mtime, names }, touched);
+        }
+        for (rec, _) in old.into_values() {
+            self.forget(rec, touched);
+        }
+    }
+
+    /// Takes away a file, or a folder with all it holds.
+    fn forget(&mut self, rec: u32, touched: &mut Vec<u32>) {
+        let mut todo = vec![rec];
+        while let Some(r) = todo.pop() {
+            if self.slots(r).next().is_some_and(|i| self.dirs.has(i)) {
+                todo.extend((0..self.len()).filter(|&i| self.parent[i] == r && !self.dead.has(i)).map(|i| self.rec[i]));
+            }
+            self.apply(&State { rec: r, ..Default::default() }, touched);
         }
     }
 
@@ -452,7 +509,10 @@ impl Index {
             x.append(self.rec[i], self.parent[i], self.names.get(i), self.dirs.has(i), self.size(i), self.mtime[i], &mut tmp);
         }
         x.excluded = std::mem::take(&mut self.excluded);
+        x.named = std::mem::take(&mut self.named);
         x.read_again = self.read_again;
+        x.source = std::mem::take(&mut self.source);
+        x.offline = self.offline;
         x.refresh();
         *self = x;
     }
@@ -678,6 +738,10 @@ mod tests {
         x.refresh();
         assert_eq!(paths(&x), want);
         assert!(t.is_empty());
+        x.apply(&state(40, true, &[(5, "Windows")]), &mut t);
+        assert!(!x.read_again);
+        x.apply(&state(42, true, &[(5, "Deep")]), &mut t);
+        assert!(x.read_again);
     }
 
     #[test]

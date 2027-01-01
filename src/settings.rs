@@ -11,6 +11,13 @@ shortcut = Ctrl+Space
 
 # Folders to leave out, one in each line:
 # exclude = C:\\Windows
+
+# More places: folders on USB, network and encrypted drives, and file lists:
+# folder = E:\\Photos
+# list = C:\\Lists\\old disk.efu
+
+# Read the folders again every night at 3:00:
+# daily = yes
 ";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -88,9 +95,13 @@ impl std::fmt::Display for Shortcut {
     }
 }
 
+#[derive(Clone, PartialEq, Debug)]
 pub struct Settings {
     pub shortcut: Shortcut,
     pub exclude: Vec<String>,
+    pub folders: Vec<String>,
+    pub lists: Vec<String>,
+    pub daily: bool,
 }
 
 pub fn file() -> PathBuf {
@@ -98,12 +109,21 @@ pub fn file() -> PathBuf {
 }
 
 fn parse(text: &str) -> Settings {
-    let mut s = Settings { shortcut: Shortcut::DEFAULT, exclude: Vec::new() };
+    let mut s = Settings {
+        shortcut: Shortcut::DEFAULT,
+        exclude: Vec::new(),
+        folders: Vec::new(),
+        lists: Vec::new(),
+        daily: false,
+    };
     for line in text.trim_start_matches('\u{FEFF}').lines() {
         let Some((name, value)) = line.split_once('=') else { continue };
         match (name.trim(), value.trim().trim_matches('"')) {
             ("shortcut", v) => s.shortcut = Shortcut::parse(v).unwrap_or(Shortcut::DEFAULT),
             ("exclude", v) if !v.is_empty() => s.exclude.push(v.to_string()),
+            ("folder", v) if !v.is_empty() => s.folders.push(v.trim_end_matches('\\').to_string()),
+            ("list", v) if !v.is_empty() => s.lists.push(v.to_string()),
+            ("daily", v) => s.daily = v.eq_ignore_ascii_case("yes"),
             _ => {}
         }
     }
@@ -111,26 +131,49 @@ fn parse(text: &str) -> Settings {
 }
 
 pub fn load() -> Settings {
-    parse(&std::fs::read_to_string(file()).unwrap_or_default())
+    read().unwrap_or_else(|| parse(""))
 }
 
-/// The text with another shortcut. Everything else in it stays as it is.
-fn with_shortcut(text: &str, s: Shortcut) -> String {
+/// None when there is no file, or none that can be read.
+pub fn read() -> Option<Settings> {
+    std::fs::read_to_string(file()).ok().map(|t| parse(&t))
+}
+
+/// The text with other values for one setting, where the old ones were. Everything else stays as it is.
+fn with_values(text: &str, name: &str, values: &[String]) -> String {
+    let new = || values.iter().map(|v| format!("{name} = {v}\r\n")).collect::<String>();
     let mut done = false;
     let mut out = String::new();
     for line in text.lines() {
-        if !done && line.split_once('=').is_some_and(|l| l.0.trim() == "shortcut") {
-            out.push_str(&format!("shortcut = {s}"));
-            done = true;
+        if line.split_once('=').is_some_and(|l| l.0.trim() == name) {
+            if !std::mem::replace(&mut done, true) {
+                out.push_str(&new());
+            }
         } else {
             out.push_str(line);
+            out.push_str("\r\n");
         }
-        out.push_str("\r\n");
     }
     if !done {
-        out.push_str(&format!("shortcut = {s}\r\n"));
+        out.push_str(&new());
     }
     out
+}
+
+fn with(text: &str, s: &Settings) -> String {
+    let old = parse(text);
+    let mut t = text.to_string();
+    let mut put = |name: &str, changed: bool, values: &[String]| {
+        if changed {
+            t = with_values(&t, name, values);
+        }
+    };
+    put("shortcut", old.shortcut != s.shortcut, &[s.shortcut.to_string()]);
+    put("exclude", old.exclude != s.exclude, &s.exclude);
+    put("folder", old.folders != s.folders, &s.folders);
+    put("list", old.lists != s.lists, &s.lists);
+    put("daily", old.daily != s.daily, &[if s.daily { "yes" } else { "no" }.to_string()]);
+    t
 }
 
 fn read_or_first() -> io::Result<String> {
@@ -140,18 +183,15 @@ fn read_or_first() -> io::Result<String> {
     }
 }
 
-pub fn save_shortcut(s: Shortcut) -> io::Result<()> {
-    let text = with_shortcut(&read_or_first()?, s);
-    std::fs::create_dir_all(file().parent().unwrap())?;
-    std::fs::write(file(), text)
-}
-
-/// Makes sure there is a file to open.
-pub fn create(s: Shortcut) -> io::Result<()> {
-    if file().exists() {
-        return Ok(());
+/// Also makes the file if there is none yet.
+pub fn save(s: &Settings) -> io::Result<()> {
+    let old = read_or_first()?;
+    let new = with(&old, s);
+    if new != old || !file().exists() {
+        std::fs::create_dir_all(file().parent().unwrap())?;
+        std::fs::write(file(), new)?;
     }
-    save_shortcut(s)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -174,8 +214,16 @@ mod tests {
         let mine = "# mine\nexclude = C:\\Windows\nshortcut=Alt+X\nexclude = \"D:\\Old stuff\"\n";
         let s = parse(mine);
         assert_eq!(s.exclude, ["C:\\Windows", "D:\\Old stuff"]);
-        let new = with_shortcut(mine, Shortcut::DEFAULT);
+        let mut t = s.clone();
+        t.shortcut = Shortcut::DEFAULT;
+        let new = with(mine, &t);
         assert_eq!(new, "# mine\r\nexclude = C:\\Windows\r\nshortcut = Ctrl+Space\r\nexclude = \"D:\\Old stuff\"\r\n");
+        t.exclude.remove(0);
+        t.folders = vec!["Z:".into(), r"\\server\share".into()];
+        t.daily = true;
+        assert_eq!(parse(&with(&new, &t)), t);
+        assert!(with(&new, &t).starts_with("# mine\r\nexclude = D:\\Old stuff\r\nshortcut"));
+        assert_eq!(with(mine, &s), mine);
         assert!(parse(FIRST_TEXT).exclude.is_empty());
     }
 }

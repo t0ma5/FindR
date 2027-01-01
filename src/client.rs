@@ -2,18 +2,25 @@
 
 use crate::index::Index;
 use crate::ntfs::merge;
+use crate::places::{self, Listing};
 use crate::sys::Pipe;
 use crate::wire::{self, State};
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub enum Event {
-    /// The whole drive was read.
-    Drive(Box<Index>),
+    /// A place was read as a whole. A file list can hold several drives.
+    Put(String, Vec<Index>),
     Changes(String, Vec<State>),
+    /// What some folders hold now.
+    Folders(String, Vec<Listing>),
+    /// The place isn't there at the moment.
+    Gone(String),
     /// The service isn't there.
     NoService,
-    /// This drive can't be read, and why.
+    /// This place can't be read, and why.
     Failed(String, String),
 }
 
@@ -51,7 +58,7 @@ pub fn follow(drive: &str, exclude: &[String], tell: &mut dyn FnMut(Event) -> bo
                 x.refresh();
                 reading = false;
                 body = Vec::new();
-                if !tell(Event::Drive(Box::new(x))) {
+                if !tell(Event::Put(drive.to_string(), vec![x])) {
                     return Ok(());
                 }
             }
@@ -66,22 +73,58 @@ pub fn follow(drive: &str, exclude: &[String], tell: &mut dyn FnMut(Event) -> bo
     }
 }
 
-/// Keeps a drive up to date for as long as the app runs.
-pub fn watch(drive: String, exclude: Vec<String>, tell: impl Fn(Event) + Send + 'static) {
-    std::thread::spawn(move || loop {
-        let result = follow(&drive, &exclude, &mut |e| {
-            tell(e);
-            true
-        });
-        if let Err(e) = result {
-            const NOT_THERE: i32 = 2;
-            const CLOSED: [i32; 2] = [109, 232];
-            match e.raw_os_error() {
-                Some(NOT_THERE) => tell(Event::NoService),
-                Some(c) if CLOSED.contains(&c) => {} // the service restarts, for example after an update
-                _ => tell(Event::Failed(drive.clone(), e.to_string())),
+#[derive(Clone, PartialEq, Debug)]
+pub enum Place {
+    /// A built-in drive, read by the service.
+    Drive(String),
+    Folder(String),
+    List(String),
+}
+
+impl Place {
+    pub fn source(&self) -> &str {
+        match self {
+            Place::Drive(s) | Place::Folder(s) | Place::List(s) => s,
+        }
+    }
+}
+
+/// Set it to true and the thread ends, and what it still has to say is not wanted.
+pub type Stop = Arc<AtomicBool>;
+
+/// Keeps a place up to date until it is stopped.
+pub fn watch(place: Place, exclude: Vec<String>, daily: bool, tell: impl Fn(Event) + Send + 'static) -> Stop {
+    let stop = Stop::default();
+    let s = stop.clone();
+    std::thread::spawn(move || {
+        let stopped = || s.load(Ordering::Relaxed);
+        let tell = |e| {
+            if !stopped() {
+                tell(e);
+            }
+        };
+        match place {
+            Place::Folder(f) => places::follow_folder(&f, &exclude, daily, &stopped, &tell),
+            Place::List(f) => places::follow_list(&f, &stopped, &tell),
+            Place::Drive(drive) => {
+                while !stopped() {
+                    let result = follow(&drive, &exclude, &mut |e| {
+                        tell(e);
+                        !stopped()
+                    });
+                    if let Err(e) = result {
+                        const NOT_THERE: i32 = 2;
+                        const CLOSED: [i32; 2] = [109, 232];
+                        match e.raw_os_error() {
+                            Some(NOT_THERE) => tell(Event::NoService),
+                            Some(c) if CLOSED.contains(&c) => {} // the service restarts, for example after an update
+                            _ => tell(Event::Failed(drive.clone(), e.to_string())),
+                        }
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                }
             }
         }
-        std::thread::sleep(Duration::from_secs(2));
     });
+    stop
 }

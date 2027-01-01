@@ -68,6 +68,21 @@ extern "system" {
     fn ConnectNamedPipe(h: Handle, ov: *mut Overlapped) -> i32;
     fn WaitNamedPipeW(name: *const u16, ms: u32) -> i32;
     fn GetLogicalDrives() -> u32;
+    fn QueryDosDeviceW(name: *const u16, out: *mut u16, n: u32) -> u32;
+    fn GetLocalTime(t: *mut [u16; 8]);
+    fn CreateEventW(s: *const c_void, manual: i32, on: i32, name: *const u16) -> Handle;
+    fn ReadDirectoryChangesW(
+        h: Handle,
+        out: *mut c_void,
+        len: u32,
+        below: i32,
+        filter: u32,
+        got: *mut u32,
+        ov: *mut Overlapped,
+        f: *const c_void,
+    ) -> i32;
+    fn GetOverlappedResultEx(h: Handle, ov: *mut Overlapped, got: *mut u32, ms: u32, alert: i32) -> i32;
+    fn CancelIoEx(h: Handle, ov: *mut Overlapped) -> i32;
     fn GetDriveTypeW(root: *const u16) -> u32;
     fn GetVolumeInformationW(
         root: *const u16,
@@ -325,6 +340,12 @@ pub fn ntfs_drives() -> Vec<String> {
     (0..26u8)
         .filter(|i| mask >> i & 1 != 0)
         .map(|i| format!("{}:", (b'A' + i) as char))
+        // a letter that stands for a folder (subst): the service doesn't know it
+        .filter(|d| {
+            let mut to = [0u16; 512];
+            unsafe { QueryDosDeviceW(wide(d).as_ptr(), to.as_mut_ptr(), 512) };
+            !to.starts_with(&[b'\\' as u16, b'?' as u16, b'?' as u16])
+        })
         .filter(|d| {
             let root = wide(&format!("{d}\\"));
             let mut fs = [0u16; 16];
@@ -363,6 +384,119 @@ pub fn user_sid() -> io::Result<String> {
         let s = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
         LocalFree(text.cast());
         Ok(s)
+    }
+}
+
+/// The form of a path that may be longer than 260 letters.
+pub fn long(path: &str) -> String {
+    if path.starts_with(r"\\?\") {
+        path.to_string()
+    } else if let Some(net) = path.strip_prefix(r"\\") {
+        format!(r"\\?\UNC\{net}")
+    } else {
+        format!(r"\\?\{path}")
+    }
+}
+
+/// Seconds since 1970: now, and when it was last 3:00 at night here.
+pub fn now_and_last_three() -> (u64, u64) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut t = [0u16; 8];
+    unsafe { GetLocalTime(&mut t) };
+    let today = t[4] as u64 * 3600 + t[5] as u64 * 60 + t[6] as u64;
+    (now, now - (today + 21 * 3600) % 86_400)
+}
+
+/// Tells what changes in a folder and below.
+pub struct Watch {
+    dir: Owned,
+    event: Owned,
+    // Windows writes into these two while it waits, so they must not move
+    ov: Box<Overlapped>,
+    buf: Vec<u32>,
+    waiting: bool,
+}
+
+impl Watch {
+    pub fn new(path: &str) -> io::Result<Watch> {
+        const LIST_DIRECTORY: u32 = 1;
+        const OPEN_EXISTING: u32 = 3;
+        const FOLDER_AND_OVERLAPPED: u32 = 0x4200_0000;
+        let name = wide(&long(&format!("{path}\\")));
+        let dir = Owned::new(unsafe {
+            CreateFileW(name.as_ptr(), LIST_DIRECTORY, 7, null(), OPEN_EXISTING, FOLDER_AND_OVERLAPPED, null_mut())
+        })?;
+        let event = Owned::new(unsafe { CreateEventW(null(), 1, 0, null()) })?;
+        let ov = Box::new(Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: event.0 });
+        let mut w = Watch { dir, event, ov, buf: vec![0; 16 << 10], waiting: false };
+        w.ask()?;
+        Ok(w)
+    }
+
+    fn ask(&mut self) -> io::Result<()> {
+        const NAMES_SIZE_DATE: u32 = 1 | 2 | 8 | 0x10;
+        self.ov.event = self.event.0;
+        let len = self.buf.len() as u32 * 4;
+        check(unsafe {
+            ReadDirectoryChangesW(
+                self.dir.0,
+                self.buf.as_mut_ptr().cast(),
+                len,
+                1,
+                NAMES_SIZE_DATE,
+                null_mut(),
+                &mut *self.ov,
+                null(),
+            )
+        })?;
+        self.waiting = true;
+        Ok(())
+    }
+
+    /// What happened, and to which path below the folder. None: nothing in this time. Empty: too much to tell.
+    pub fn next(&mut self, ms: u32) -> io::Result<Option<Vec<(u32, String)>>> {
+        const TIMEOUT: i32 = 258;
+        const NOT_YET: i32 = 996;
+        let mut got = 0;
+        if unsafe { GetOverlappedResultEx(self.dir.0, &mut *self.ov, &mut got, ms, 0) } == 0 {
+            let e = io::Error::last_os_error();
+            return match e.raw_os_error() {
+                Some(TIMEOUT | NOT_YET) => Ok(None),
+                _ => {
+                    self.waiting = false;
+                    Err(e)
+                }
+            };
+        }
+        self.waiting = false;
+        let b: Vec<u8> = self.buf[..(got as usize).div_ceil(4)].iter().flat_map(|w| w.to_le_bytes()).collect();
+        self.ask()?;
+        let n = |o: usize| b.get(o..o + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at + 12 <= b.len() {
+            let name = b.get(at + 12..at + 12 + n(at + 8)).unwrap_or_default();
+            let units: Vec<u16> = name.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            out.push((n(at + 4) as u32, String::from_utf16_lossy(&units)));
+            if n(at) == 0 {
+                break;
+            }
+            at += n(at);
+        }
+        Ok(Some(out))
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        if self.waiting {
+            // Windows must let go of the buffer before it is freed
+            let mut got = 0;
+            unsafe {
+                CancelIoEx(self.dir.0, &mut *self.ov);
+                GetOverlappedResultEx(self.dir.0, &mut *self.ov, &mut got, u32::MAX, 0);
+            }
+        }
     }
 }
 

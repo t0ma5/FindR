@@ -184,8 +184,66 @@ pub struct MenuInfo {
     pub data: usize,
 }
 
+#[repr(C)]
+pub struct FileOperation {
+    pub hwnd: H,
+    pub what: u32,
+    pub from: *const u16,
+    pub to: *const u16,
+    pub flags: u16,
+    pub stopped: i32,
+    pub names: H,
+    pub title: *const u16,
+}
+
+#[repr(C)]
+pub struct BrowseInfo {
+    pub owner: H,
+    pub root: H,
+    pub name: *mut u16,
+    pub title: *const u16,
+    pub flags: u32,
+    pub callback: *const c_void,
+    pub l: isize,
+    pub image: i32,
+}
+
+#[repr(C)]
+pub struct OpenFileName {
+    pub size: u32,
+    pub owner: H,
+    pub instance: H,
+    pub filter: *const u16,
+    pub custom: *mut u16,
+    pub custom_max: u32,
+    pub filter_index: u32,
+    pub file: *mut u16,
+    pub file_max: u32,
+    pub file_title: *mut u16,
+    pub file_title_max: u32,
+    pub dir: *const u16,
+    pub title: *const u16,
+    pub flags: u32,
+    pub offsets: [u16; 2],
+    pub ending: *const u16,
+    pub data: isize,
+    pub hook: *const c_void,
+    pub template: *const u16,
+    pub reserved: *mut c_void,
+    pub reserved2: u32,
+    pub flags_ex: u32,
+}
+
+#[link(name = "comdlg32", kind = "raw-dylib")]
+extern "system" {
+    pub fn GetSaveFileNameW(o: *mut OpenFileName) -> i32;
+    pub fn GetOpenFileNameW(o: *mut OpenFileName) -> i32;
+}
+
 #[link(name = "kernel32")]
 extern "system" {
+    pub fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+    pub fn GetLocaleInfoEx(name: *const u16, what: u32, out: *mut u16, n: i32) -> i32;
     pub fn GetModuleHandleW(n: *const u16) -> H;
     pub fn GlobalAlloc(flags: u32, n: usize) -> H;
     pub fn GlobalLock(h: H) -> *mut u8;
@@ -226,6 +284,8 @@ extern "system" {
     pub fn GetMonitorInfoW(m: H, i: *mut Monitor) -> i32;
     pub fn GetDpiForWindow(h: H) -> u32;
     pub fn GetSystemMetricsForDpi(i: i32, dpi: u32) -> i32;
+    pub fn DestroyWindow(h: H) -> i32;
+    pub fn DrawTextW(dc: H, s: *mut u16, n: i32, r: *mut Rect, flags: u32) -> i32;
     pub fn SetFocus(h: H) -> H;
     pub fn GetFocus() -> H;
     pub fn GetKeyState(k: i32) -> i16;
@@ -303,10 +363,14 @@ extern "system" {
 #[link(name = "shell32", kind = "raw-dylib")]
 extern "system" {
     pub fn ShellExecuteW(h: H, verb: *const u16, file: *const u16, args: *const u16, dir: *const u16, show: i32) -> isize;
+    pub fn SHFileOperationW(o: *mut FileOperation) -> i32;
+    pub fn SHBrowseForFolderW(b: *const BrowseInfo) -> H;
+    pub fn SHGetPathFromIDListEx(id: H, out: *mut u16, n: u32, flags: i32) -> i32;
     pub fn SHGetFileInfoW(p: *const u16, attributes: u32, out: *mut FileInfo, n: u32, flags: u32) -> H;
 }
 
 #[link(name = "ole32", kind = "raw-dylib")]
 extern "system" {
+    pub fn CoTaskMemFree(p: H);
     pub fn CoInitializeEx(r: *const c_void, kind: u32) -> i32;
 }

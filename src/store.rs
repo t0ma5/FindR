@@ -1,6 +1,7 @@
 //! All drives together: searching, sorting, and keeping the order right while files change.
 
 use crate::index::{Bits, Index};
+use crate::places::Listing;
 use crate::pool::Pool;
 use crate::search::{search, Query};
 use crate::wire::State;
@@ -16,7 +17,7 @@ pub enum Sort {
 }
 
 /// One slot of one drive in four bytes.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Id(pub u32);
 
 const SLOT: u32 = 28;
@@ -132,28 +133,40 @@ impl Store {
         }
     }
 
-    /// Takes a freshly read drive, in place of the old one with the same letter.
-    /// Ids from before mean nothing afterwards.
-    pub fn put(&mut self, x: Index) {
-        self.ready = false;
-        self.touched = Vec::new();
-        match self.drives.iter().position(|d| d.drive == x.drive) {
-            Some(d) => self.drives[d] = x,
-            None if self.drives.len() < MOST_DRIVES => {
-                // in the order of their letters, as the order by path needs it
-                let at = self.drives.partition_point(|d| d.drive < x.drive);
-                self.drives.insert(at, x);
+    /// Takes what was freshly read from a place, in the place of what was known of it. Ids from before mean nothing
+    /// afterwards. False when there are too many places.
+    pub fn put(&mut self, source: &str, new: Vec<Index>) -> bool {
+        self.remove(source);
+        for x in new {
+            if self.drives.len() == MOST_DRIVES {
+                return false;
             }
-            None => {}
+            // in the order of their letters, as the order by path needs it
+            let at = self.drives.partition_point(|d| (&d.drive, &d.source) < (&x.drive, &x.source));
+            self.drives.insert(at, x);
         }
+        true
     }
 
-    pub fn apply(&mut self, drive: &str, states: &[State]) {
-        let Some(d) = self.drives.iter().position(|x| x.drive == drive) else { return };
+    /// Ids from before mean nothing afterwards.
+    pub fn remove(&mut self, source: &str) {
+        self.ready = false;
+        self.touched = Vec::new();
+        self.drives.retain(|d| d.source != source);
+    }
+
+    pub fn apply(&mut self, source: &str, states: &[State]) {
+        self.change(source, |x, slots| states.iter().for_each(|s| x.apply(s, slots)));
+    }
+
+    pub fn apply_folders(&mut self, source: &str, folders: &[Listing]) {
+        self.change(source, |x, slots| folders.iter().for_each(|(below, e)| x.apply_folder(below, e, slots)));
+    }
+
+    fn change(&mut self, source: &str, f: impl FnOnce(&mut Index, &mut Vec<u32>)) {
+        let Some(d) = self.drives.iter().position(|x| x.source == source) else { return };
         let mut slots = Vec::new();
-        for s in states {
-            self.drives[d].apply(s, &mut slots);
-        }
+        f(&mut self.drives[d], &mut slots);
         if self.ready {
             self.touched.extend(slots.into_iter().map(|s| Id::new(d, s as usize)));
             if self.touched.len() > 100_000 {
@@ -163,6 +176,12 @@ impl Store {
         if !self.ready {
             self.touched = Vec::new();
         }
+    }
+
+    /// How many names a place has.
+    pub fn count(&self, source: &str) -> Option<usize> {
+        let mut of: Vec<_> = self.drives.iter().filter(|d| d.source == source).map(|d| d.visible.count()).collect();
+        of.pop().map(|n| n + of.iter().sum::<usize>())
     }
 
     /// Clears away dead slots where it pays off. True when ids have changed.
@@ -319,8 +338,8 @@ mod tests {
     #[test]
     fn order_stays_right_while_files_change() {
         let mut s = Store::new();
-        s.put(Index::build(fake::random(20_000, 3), "C:", &[]));
-        s.put(Index::build(fake::random(9_000, 4), "D:", &[]));
+        s.put("C:", vec![Index::build(fake::random(20_000, 3), "C:", &[])]);
+        s.put("D:", vec![Index::build(fake::random(9_000, 4), "D:", &[])]);
         let mut r = fake::Rng(7);
         let q = Query::parse("*");
         for round in 0..12 {
@@ -355,7 +374,7 @@ mod tests {
     #[test]
     fn nothing_typed_finds_nothing() {
         let mut s = Store::new();
-        s.put(Index::build(fake::random(100, 3), "C:", &[]));
+        s.put("C:", vec![Index::build(fake::random(100, 3), "C:", &[])]);
         assert!(s.find(&Query::parse(" "), Sort::Date).is_empty());
     }
 }

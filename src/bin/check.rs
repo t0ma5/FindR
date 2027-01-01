@@ -27,7 +27,7 @@ fn start(drive: &str) -> Receiver<Event> {
 
 fn whole(rx: &Receiver<Event>) -> Index {
     match rx.recv().expect("the service closed the pipe") {
-        Event::Drive(x) => *x,
+        Event::Put(_, mut x) => x.remove(0),
         Event::Failed(d, e) => panic!("{d} {e}"),
         _ => panic!("changes before the drive"),
     }
@@ -41,7 +41,8 @@ fn read() {
     for r in &rx {
         let x = whole(r);
         println!("{} {} names after {:.0} ms", x.drive, x.len(), begin.elapsed().as_secs_f64() * 1e3);
-        s.put(x);
+        let d = x.drive.clone();
+        s.put(&d, vec![x]);
     }
     let t = Instant::now();
     s.find(&Query::parse("a"), Sort::Date);
