@@ -109,6 +109,8 @@ pub mod settings {
     pub const AUTOSTART: &str = "Start with Windows";
     pub const AUTOSTART_NOTE: &str = "Without a window, so that the shortcut works at once";
     pub const SHORTCUT: &str = "Shortcut that opens FindR";
+    pub const CLOSE: &str = "Close after opening a file";
+    pub const CLOSE_NOTE: &str = "Only the window. The shortcut opens it again";
     pub const LEFT_OUT: &str = "Left out";
     pub const ADD_EXCLUDE: &str = "Leave out a folder";
     pub const ADD_EXCLUDE_NOTE: &str = "It is not found, with everything in it. Saves memory, too";

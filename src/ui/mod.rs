@@ -741,6 +741,15 @@ impl App {
         self.took[1].set(t.elapsed().as_micros() as usize);
     }
 
+    fn close(&self) {
+        // only here to ask for the update: nothing stays behind
+        if self.offers.get() {
+            unsafe { PostQuitMessage(0) };
+        } else {
+            self.hide();
+        }
+    }
+
     fn hide(&self) {
         unsafe {
             self.end_capture();
@@ -865,6 +874,10 @@ impl App {
             2 | 3 => self.say(text::GONE),
             5 | 1223 => {} // the user said no to the question of Windows
             0..=32 => self.say(text::NOT_OPENED),
+            // later, because the list may be in the middle of a double click
+            _ if self.settings.borrow().close => unsafe {
+                PostMessageW(self.window.get(), 0x10, 0, 0);
+            },
             _ => {}
         }
     }
@@ -1698,7 +1711,7 @@ impl App {
                     EndPaint(h, &p);
                 }
                 0x14 => return Some(1),
-                0x10 => self.hide(),
+                0x10 => self.close(),
                 // another window comes to the front
                 0x06 if w & 0xFFFF == 0 => self.was_in.set(GetFocus()),
                 // back again: typing goes on where it was

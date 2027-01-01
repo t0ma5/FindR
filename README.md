@@ -29,6 +29,7 @@ The service reads only built-in NTFS drives. Other places can be added in the se
 Open the menu (the three dots) and choose "Settings". The lists there are empty until you add something.
 
 - **Shortcut.** The keys that open FindR. If another program already uses them, FindR says so.
+- **Close after opening a file.** On at first. Only the window closes, FindR stays ready.
 - **Start with Windows.** Without a window, so that the shortcut works at once.
 - **Left out.** Folders that are not found, with everything in them. This saves memory, too.
 - **More places.** Folders or whole drives on USB, network and encrypted drives. FindR reads them once and then watches them for changes. When a drive goes away, its names are dropped, and when it comes back, it is read again. Some drives don't tell when files change: for those, "Read them again every night" reads all added folders again at 3:00. This switch shows up once a folder is added.
@@ -43,6 +44,7 @@ The lines in the settings file:
 | Line | Does |
 |---|---|
 | `shortcut = Ctrl+Space` | The keys that open FindR |
+| `close = no` | Keeps the window open after a file was opened |
 | `exclude = C:\Windows` | Leaves out a folder. One line for each folder |
 | `folder = E:\Photos` | Adds a folder or drive. One line for each |
 | `list = C:\Lists\old disk.findr` | Adds a file list. One line for each |

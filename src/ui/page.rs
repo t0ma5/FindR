@@ -19,6 +19,7 @@ pub enum Page {
 pub enum Act {
     Nothing,
     Shortcut,
+    Close,
     Autostart,
     AddExclude,
     RemoveExclude(usize),
@@ -239,6 +240,7 @@ impl App {
         add(t::KEYS, "", Act::Nothing, None);
         add(t::SHORTCUT, &self.shortcut.get().to_string(), Act::Shortcut, None);
 
+        add(t::CLOSE, t::CLOSE_NOTE, Act::Close, Some(s.close));
         // another copy of the program would not be the one that starts
         if std::env::current_exe().is_ok_and(|e| e == service::installed_exe()) {
             add(t::AUTOSTART, t::AUTOSTART_NOTE, Act::Autostart, Some(setup::starts_with_windows()));
@@ -308,6 +310,11 @@ impl App {
                     self.say(text::NOT_SAVED);
                 }
                 return self.make_lines();
+            }
+            Act::Close => {
+                new.close = !new.close;
+                self.change(new);
+                return;
             }
             Act::Daily => {
                 new.daily = !new.daily;

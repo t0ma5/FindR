@@ -9,6 +9,9 @@ const FIRST_TEXT: &str = "\
 
 shortcut = Ctrl+Space
 
+# Keep the window open after opening a file:
+# close = no
+
 # Folders to leave out, one in each line:
 # exclude = C:\\Windows
 
@@ -98,6 +101,8 @@ impl std::fmt::Display for Shortcut {
 #[derive(Clone, PartialEq, Debug)]
 pub struct Settings {
     pub shortcut: Shortcut,
+    /// The window closes after a file was opened.
+    pub close: bool,
     pub exclude: Vec<String>,
     pub folders: Vec<String>,
     pub lists: Vec<String>,
@@ -111,6 +116,7 @@ pub fn file() -> PathBuf {
 fn parse(text: &str) -> Settings {
     let mut s = Settings {
         shortcut: Shortcut::DEFAULT,
+        close: true,
         exclude: Vec::new(),
         folders: Vec::new(),
         lists: Vec::new(),
@@ -120,6 +126,7 @@ fn parse(text: &str) -> Settings {
         let Some((name, value)) = line.split_once('=') else { continue };
         match (name.trim(), value.trim().trim_matches('"')) {
             ("shortcut", v) => s.shortcut = Shortcut::parse(v).unwrap_or(Shortcut::DEFAULT),
+            ("close", v) => s.close = !v.eq_ignore_ascii_case("no"),
             ("exclude", v) if !v.is_empty() => s.exclude.push(v.to_string()),
             ("folder", v) if !v.is_empty() => s.folders.push(v.trim_end_matches('\\').to_string()),
             ("list", v) if !v.is_empty() => s.lists.push(v.to_string()),
@@ -172,7 +179,9 @@ fn with(text: &str, s: &Settings) -> String {
     put("exclude", old.exclude != s.exclude, &s.exclude);
     put("folder", old.folders != s.folders, &s.folders);
     put("list", old.lists != s.lists, &s.lists);
-    put("daily", old.daily != s.daily, &[if s.daily { "yes" } else { "no" }.to_string()]);
+    let yes = |on: bool| [if on { "yes" } else { "no" }.to_string()];
+    put("close", old.close != s.close, &yes(s.close));
+    put("daily", old.daily != s.daily, &yes(s.daily));
     t
 }
 
@@ -221,6 +230,8 @@ mod tests {
         t.exclude.remove(0);
         t.folders = vec!["Z:".into(), r"\\server\share".into()];
         t.daily = true;
+        assert!(t.close);
+        t.close = false;
         assert_eq!(parse(&with(&new, &t)), t);
         assert!(with(&new, &t).starts_with("# mine\r\nexclude = D:\\Old stuff\r\nshortcut"));
         assert_eq!(with(mine, &s), mine);
