@@ -132,6 +132,7 @@ impl App {
         if removed {
             self.rows.borrow_mut().clear();
             // the drives behind it have new numbers
+            self.forget_archives();
             self.place_opened();
             self.search(false);
         }

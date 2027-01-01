@@ -722,6 +722,9 @@ impl App {
             return;
         }
         let events = std::mem::take(&mut *self.events.lock().unwrap());
+        if !events.is_empty() {
+            self.forget_archives();
+        }
         let mut changed = false;
         let mut renumbered = false;
         let mut told = false;

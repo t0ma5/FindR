@@ -25,6 +25,9 @@ pub struct Inside {
     entries: RefCell<Vec<(Id, Entry)>>,
     /// Where each of them stands in the order that is shown.
     keys: RefCell<Vec<Key>>,
+    /// All archives that can be read, in the order they were asked for. Kept while the index stays as it is: every
+    /// letter that is typed needs them again.
+    all_archives: RefCell<Option<((Sort, bool), Vec<Id>)>>,
     state: Cell<State>,
 }
 
@@ -54,6 +57,7 @@ impl Inside {
             merged: RefCell::default(),
             entries: RefCell::default(),
             keys: RefCell::default(),
+            all_archives: RefCell::default(),
             state: Cell::default(),
         }
     }
@@ -211,18 +215,23 @@ impl App {
             }
         }
         if i.archives.get() && !in_meta {
-            let (sort, turned) = self.sort.get();
-            let kinds = Query::parse(&format!("ext:{}", read::ARCHIVES.join(";")));
-            let mut all = self.store.borrow_mut().find(&kinds, sort);
-            if turned {
-                all.reverse();
+            let order = self.sort.get();
+            let mut kept = i.all_archives.borrow_mut();
+            if !kept.as_ref().is_some_and(|k: &((Sort, bool), Vec<Id>)| k.0 == order) {
+                let kinds = Query::parse(&format!("ext:{}", read::ARCHIVES.join(";")));
+                let mut all = self.store.borrow_mut().find(&kinds, order.0);
+                if order.1 {
+                    all.reverse();
+                }
+                let store = self.store.borrow();
+                all.retain(|id: &Id| {
+                    let (x, s) = (&store.drives[id.drive()], id.slot());
+                    let name = std::str::from_utf8(x.names.get(s));
+                    !x.offline && !x.is_dir(s) && name.is_ok_and(read::is_archive)
+                });
+                *kept = Some((order, all));
             }
-            let store = self.store.borrow();
-            send.extend(all.iter().filter(|id| {
-                let (x, s) = (&store.drives[id.drive()], id.slot());
-                let name = std::str::from_utf8(x.names.get(s));
-                !x.offline && !x.is_dir(s) && name.is_ok_and(read::is_archive)
-            }));
+            send.extend_from_slice(&kept.as_ref().unwrap().1);
         }
         let total = send.len();
         *i.sent.borrow_mut() = send;
@@ -344,6 +353,11 @@ impl App {
         self.show_rows(Query::parse(&self.typed()), rows, !first);
     }
 
+    /// Files have come, gone or changed: the list of archives is made anew when it is needed.
+    pub fn forget_archives(&self) {
+        self.inside.all_archives.borrow_mut().take();
+    }
+
     pub fn cancel_inside(&self) {
         let i = &self.inside;
         unsafe { KillTimer(self.window.get(), TIMER_INSIDE) };
@@ -369,6 +383,7 @@ impl App {
         }
         *i.entries.borrow_mut() = Vec::new();
         *i.keys.borrow_mut() = Vec::new();
+        self.forget_archives();
         unsafe { SetWindowTextW(i.field.get(), wide("").as_ptr()) };
         self.layout();
     }
