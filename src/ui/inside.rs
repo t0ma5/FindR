@@ -2,7 +2,7 @@
 
 use super::*;
 use findr_core::read;
-use findr_core::store::merge_in;
+use findr_core::store::{merge_in, Key};
 use findr_core::reader::{start, Entry, Job, Link, Progress, PROBLEMS};
 
 pub struct Inside {
@@ -19,12 +19,12 @@ pub struct Inside {
     next: RefCell<Option<Job>>,
     /// The files that were sent.
     sent: RefCell<Vec<Id>>,
-    /// What the names alone have found.
-    by_name: RefCell<Vec<Id>>,
-    /// Found inside, by the place in `sent`.
-    hits: RefCell<Vec<(u32, Id)>>,
+    /// What the names alone have found, and in its place among them what was found inside. Some of it may be gone.
+    merged: RefCell<Vec<Id>>,
     /// Things in archives: the archive, and what it is.
     entries: RefCell<Vec<(Id, Entry)>>,
+    /// Where each of them stands in the order that is shown.
+    keys: RefCell<Vec<Key>>,
     state: Cell<State>,
 }
 
@@ -51,9 +51,9 @@ impl Inside {
             job: Cell::new(0),
             next: RefCell::default(),
             sent: RefCell::default(),
-            by_name: RefCell::default(),
-            hits: RefCell::default(),
+            merged: RefCell::default(),
             entries: RefCell::default(),
+            keys: RefCell::default(),
             state: Cell::default(),
         }
     }
@@ -184,15 +184,15 @@ impl App {
         let i = &self.inside;
         unsafe { KillTimer(self.window.get(), TIMER_INSIDE) };
         i.job.set(i.job.get().wrapping_add(1) & 0xFFFF_FFF);
-        i.hits.borrow_mut().clear();
         i.entries.borrow_mut().clear();
+        i.keys.borrow_mut().clear();
         i.next.borrow_mut().take();
         i.state.set(State::default());
         if !i.on(q) {
             if let Some(l) = i.link.borrow().as_ref() {
                 l.cancel();
             }
-            i.by_name.borrow_mut().clear();
+            i.merged.borrow_mut().clear();
             return rows;
         }
         let text = i.text();
@@ -224,25 +224,28 @@ impl App {
                 !x.offline && !x.is_dir(s) && name.is_ok_and(read::is_archive)
             }));
         }
-        let files = {
-            let store = self.store.borrow();
-            send.iter().map(|id| String::from_utf8_lossy(&store.path(*id)).into_owned()).collect()
-        };
         let total = send.len();
         *i.sent.borrow_mut() = send;
-        *i.next.borrow_mut() = Some(Job { main: self.typed(), text: text.unwrap_or_default(), files });
+        // the paths are written when the job is sent: most jobs are typed over before that
+        *i.next.borrow_mut() = Some(Job { main: self.typed(), text: text.unwrap_or_default(), files: Vec::new() });
         i.state.set(State { runs: total > 0, total, ..Default::default() });
         const A_MOMENT: u32 = 250;
         unsafe { SetTimer(self.window.get(), TIMER_INSIDE, A_MOMENT, null()) };
         // with text or metadata the names alone say nothing yet
         let rows = if in_text || in_meta { Vec::new() } else { rows };
-        *i.by_name.borrow_mut() = rows.clone();
+        *i.merged.borrow_mut() = rows.clone();
         rows
     }
 
     pub fn send_inside(&self) {
         let i = &self.inside;
-        let Some(job) = i.next.borrow_mut().take() else { return };
+        let Some(mut job) = i.next.borrow_mut().take() else { return };
+        {
+            // the ids still mean the same files: when they change, there is a new search and a new job
+            let store = self.store.borrow();
+            let path = |id: &Id| String::from_utf8_lossy(&store.path(*id)).into_owned();
+            job.files = i.sent.borrow().iter().map(path).collect();
+        }
         let mut link = i.link.borrow_mut();
         if link.is_none() {
             let Ok(exe) = std::env::current_exe() else { return };
@@ -261,31 +264,54 @@ impl App {
             return; // asked for again when that is over
         }
         let mut any = false;
-        let mut more = false;
+        let mut new: Vec<(Key, Id)> = Vec::new();
+        let (sort, down) = self.sort.get();
         for p in std::mem::take(&mut *i.answers.lock().unwrap()) {
             if p.job != i.job.get() {
                 continue;
             }
             any = true;
             let sent = i.sent.borrow();
-            let mut hits = i.hits.borrow_mut();
+            let store = self.store.borrow();
             let mut entries = i.entries.borrow_mut();
+            let mut keys = i.keys.borrow_mut();
             for h in p.hits {
                 let Some(&id) = sent.get(h.file as usize) else { continue };
-                more = true;
-                hits.push((h.file, match h.entry {
-                    Some(e) => {
-                        entries.push((id, e));
-                        Id::in_archive(entries.len() - 1)
+                let Some(e) = h.entry else {
+                    new.push((store.key(id, sort), id));
+                    continue;
+                };
+                // its folder is the archive, and the folders in the archive
+                let mut folder = store.path(id);
+                let name = match e.name.rsplit_once('\\') {
+                    Some((f, n)) => {
+                        folder.push(b'\\');
+                        folder.extend_from_slice(f.as_bytes());
+                        n
                     }
-                    None => id,
-                }));
+                    None => e.name.as_str(),
+                };
+                // one for the list, where later hits look for their place, and one for this hit on its way there
+                let key = || Key::new(sort, id.drive(), &folder, name, e.size, e.mtime);
+                keys.push(key());
+                new.push((key(), Id::in_archive(entries.len())));
+                entries.push((id, e));
             }
             i.state.set(State { runs: !p.over, done: p.done, total: p.total, problems: p.problems, full: p.full });
         }
-        if more {
-            // in the order of the names, not of the answers
-            i.hits.borrow_mut().sort_by_key(|h| h.0);
+        if !new.is_empty() {
+            // only what is new looks for its place: the rest is in order already
+            let all = {
+                let (old, store, keys) = (i.merged.borrow(), self.store.borrow(), i.keys.borrow());
+                merge_in(&old, new, down, |id: Id, k: &Key| {
+                    if id.is_in_archive() {
+                        keys[id.slot()].cmp(k)
+                    } else {
+                        store.against(id, k, sort)
+                    }
+                })
+            };
+            *i.merged.borrow_mut() = all;
             self.show_found();
         } else if any {
             unsafe { InvalidateRect(self.window.get(), null(), 0) };
@@ -307,11 +333,8 @@ impl App {
                 let o = self.outside(*id);
                 !store.drives[o.drive()].is_dead(o.slot())
             };
-            let hits = i.hits.borrow();
-            let names: Vec<Id> = i.by_name.borrow().iter().copied().filter(there).collect();
-            let hits: Vec<Id> = hits.iter().map(|h| h.1).filter(there).collect();
-            let (sort, down) = self.sort.get();
-            merge_in(&names, hits, down, |id| self.sort_key(id, sort))
+            let all: Vec<Id> = i.merged.borrow().iter().copied().filter(there).collect();
+            all
         };
         // the first ones are shown like a new search: the first row is chosen
         self.show_rows(Query::parse(&self.typed()), rows, !first);
@@ -337,11 +360,11 @@ impl App {
         i.documents.set(false);
         i.archives.set(false);
         i.state.set(State::default());
-        for list in [&i.sent, &i.by_name] {
+        for list in [&i.sent, &i.merged] {
             *list.borrow_mut() = Vec::new();
         }
-        *i.hits.borrow_mut() = Vec::new();
         *i.entries.borrow_mut() = Vec::new();
+        *i.keys.borrow_mut() = Vec::new();
         unsafe { SetWindowTextW(i.field.get(), wide("").as_ptr()) };
         self.layout();
     }
@@ -365,23 +388,6 @@ impl App {
             p.extend(self.inside.entries.borrow()[id.slot()].1.name.encode_utf16());
         }
         p
-    }
-
-    fn sort_key(&self, id: Id, sort: Sort) -> (u64, String) {
-        if matches!(sort, Sort::Name | Sort::Path) {
-            let a = self.about(id);
-            let t = if sort == Sort::Name { [a.name, a.folder] } else { [a.folder, a.name] };
-            return (0, t.join("\\").to_ascii_lowercase());
-        }
-        let (size, mtime) = if id.is_in_archive() {
-            let e = &self.inside.entries.borrow()[id.slot()].1;
-            (e.size, e.mtime)
-        } else {
-            let store = self.store.borrow();
-            let (x, i) = (&store.drives[id.drive()], id.slot());
-            (x.size(i), x.mtime[i])
-        };
-        (if sort == Sort::Size { size } else { mtime as u64 }, String::new())
     }
 
     pub fn about(&self, id: Id) -> About {
