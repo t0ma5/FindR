@@ -1,6 +1,6 @@
 # FindR
 
-FindR finds files and folders by name on Windows. Press a shortcut, type, and the matching files show up while you type.
+FindR finds files and folders by name on Windows. Press a keyboard shortcut, type, and the matching files show up while you type. Simple, light and Rust(y). The project was born as an alternative to [Everything by voidtools](https://www.voidtools.com/).
 
 It is made for Windows on ARM64 first. There is also an x64 build. It has one dark window and few settings, and it tries to use little memory.
 
