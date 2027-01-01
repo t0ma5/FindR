@@ -29,6 +29,8 @@ Both with their default settings, on the same laptop and the same two drives, wi
 | First start, until all names are there | **1.3 s** | 2.2 to 2.8 s |
 | Every later start | 1.3 s | **0.3 s** |
 
+Why Everything starts faster the second time: it saves its index on the disk, loads it at the next start and only catches up on what has changed. FindR saves no index and reads all names from the drives again. That costs about a second when FindR starts, usually once after Windows does, and leaves [no list of your files behind](#privacy).
+
 Time for a search. Both find the same, give or take one file that changed meanwhile:
 
 | Search | Results | FindR, by name | Everything, by name | FindR, by date | Everything, by date |
@@ -198,7 +200,8 @@ If some of the names come from a folder you added, FindR warns first: on an encr
 
 - FindR sends nothing over the internet, also no statistics. It uses the network only to read network folders you add.
 - It doesn't look for updates by itself. "Check for updates" in the settings opens the release page in your browser.
-- The list of your files is kept in memory only. It is written to disk only when you save results, except for the files you open, see below.
+- **No list of your files on the disk.** FindR keeps the names in memory and reads them again at each start. This matters most for encrypted, USB and network drives that you add: a saved index would leave their file names readable on your PC after the drive is locked or unplugged. FindR drops those names when the drive goes away. Windows can still move parts of any program's memory to its own page file.
+- Names are written to the disk only when you save results, and for the files you open, see below.
 - The app writes two small files by itself, in `%APPDATA%\FindR`. `settings.txt` is a text file and names the folders and file lists you choose in the settings. `opened.dat` holds the paths of the last 100 files you opened with FindR, but not what you typed. Windows encrypts it, so that only your Windows account can read it. You can clear it or turn it off in the settings.
 
 ## Why it needs a service
