@@ -1,7 +1,7 @@
 //! The app's end of the pipe: one thread for each drive that reads it, builds the index and passes changes on.
 
 use crate::index::Index;
-use crate::ntfs::merge;
+use crate::ntfs::Merger;
 use crate::places::{self, Listing};
 use crate::service;
 use crate::sys::Pipe;
@@ -41,7 +41,7 @@ pub fn follow(drive: &str, exclude: &[String], tell: &mut dyn FnMut(Event) -> bo
     // a drive has at most so many names, and a piece of it is smaller than the records it was read from
     const MOST_RECORDS: usize = 1 << 28;
     let mut room = 1 << 20;
-    let mut pieces = Vec::new();
+    let mut whole = Merger::new(0);
     // changes that came while the drive was still being read
     let mut early = Vec::new();
     let mut reading = true;
@@ -55,10 +55,11 @@ pub fn follow(drive: &str, exclude: &[String], tell: &mut dyn FnMut(Event) -> bo
                     return Err(wire::broken());
                 }
                 room += records * 4096;
+                whole = Merger::new(records);
             }
             wire::PIECE if reading && body.len() <= room => {
                 room -= body.len();
-                pieces.push(wire::get_piece(&body).ok_or_else(wire::broken)?);
+                whole.add(&wire::get_piece(&body).ok_or_else(wire::broken)?);
             }
             wire::CHANGES => {
                 let states = wire::get_states(&body).ok_or_else(wire::broken)?;
@@ -70,7 +71,7 @@ pub fn follow(drive: &str, exclude: &[String], tell: &mut dyn FnMut(Event) -> bo
                 }
             }
             wire::READY => {
-                let raw = merge(records, std::mem::take(&mut pieces).into_iter());
+                let raw = std::mem::replace(&mut whole, Merger::new(0)).finish();
                 let mut x = Index::build(raw, drive, exclude);
                 let mut touched = Vec::new();
                 std::mem::take(&mut early).iter().for_each(|s| x.apply(s, &mut touched));

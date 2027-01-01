@@ -482,36 +482,55 @@ impl Table {
     }
 }
 
-/// Puts the pieces together, in any order.
-pub fn merge(records: usize, pieces: impl Iterator<Item = Piece>) -> RawVolume {
-    let mut raw = RawVolume {
-        size: vec![0; records],
-        mtime: vec![0; records],
-        flags: vec![0; records],
-        ..Default::default()
-    };
-    let mut far = Vec::new();
-    for p in pieces {
+/// Puts the pieces together as they come, in any order: so they don't all wait in memory beside the whole.
+pub struct Merger {
+    raw: RawVolume,
+    far: Vec<(u32, u64)>,
+}
+
+impl Merger {
+    pub fn new(records: usize) -> Merger {
+        let raw = RawVolume {
+            size: vec![0; records],
+            mtime: vec![0; records],
+            flags: vec![0; records],
+            ..Default::default()
+        };
+        Merger { raw, far: Vec::new() }
+    }
+
+    pub fn add(&mut self, p: &Piece) {
+        let raw = &mut self.raw;
         for m in &p.metas {
             let r = m.rec as usize;
-            if r >= records {
+            if r >= raw.flags.len() {
                 continue;
             }
             raw.size[r] = m.size;
             raw.mtime[r] = m.mtime;
             raw.flags[r] = m.flags;
         }
-        far.extend_from_slice(&p.far_sizes);
+        self.far.extend_from_slice(&p.far_sizes);
         let shift = raw.text.len() as u32;
-        raw.names.extend(p.names.iter().map(|n| RawName { off: n.off + shift, ..*n }));
+        raw.names.extend(p.names.iter().map(|n: &RawName| RawName { off: n.off + shift, ..*n }));
         raw.text.extend_from_slice(&p.text);
     }
-    for (r, s) in far {
-        if let Some(slot) = raw.size.get_mut(r as usize) {
-            *slot = s;
+
+    pub fn finish(mut self) -> RawVolume {
+        for (r, s) in self.far {
+            if let Some(slot) = self.raw.size.get_mut(r as usize) {
+                *slot = s;
+            }
         }
+        self.raw
     }
-    raw
+}
+
+/// Puts the pieces together, in any order.
+pub fn merge(records: usize, pieces: impl Iterator<Item = Piece>) -> RawVolume {
+    let mut m = Merger::new(records);
+    pieces.for_each(|p: Piece| m.add(&p));
+    m.finish()
 }
 
 #[cfg(test)]
