@@ -254,9 +254,7 @@ impl Store {
     pub fn add_up(&mut self) -> bool {
         let mut any = false;
         for (d, x) in self.drives.iter_mut().enumerate().filter(|d| d.1.sums_are_old()) {
-            if x.refresh() && self.sort == Sort::Path {
-                self.ready = false;
-            }
+            x.refresh();
             let mut slots = Vec::new();
             x.add_up(&mut slots);
             any |= !slots.is_empty();
@@ -297,12 +295,14 @@ impl Store {
     }
 
     fn arrange(&mut self, sort: Sort) {
-        let mut folders_changed = false;
+        let mut moved = false;
         for d in &mut self.drives {
-            folders_changed |= d.refresh();
+            d.refresh();
+            moved |= d.take_moved();
         }
-        // a folder that moved takes all it holds to another place in the order by path
-        if sort != self.sort || sort == Sort::Path && folders_changed {
+        // A folder that moved takes all it holds to another place in the order by path. New folders and folders that
+        // went away don't: they find their place like files do.
+        if sort != self.sort || sort == Sort::Path && moved {
             self.ready = false;
             self.touched = Vec::new();
         }
@@ -400,8 +400,21 @@ impl Store {
         self.arrange(sort);
         let pool = &mut self.pool;
         let sets: Vec<Bits> = self.drives.iter().map(|x| search(x, pool, q).unwrap_or_default()).collect();
+        let hit = |id: &Id| sets[id.drive()].has(id.slot());
         let mut out = Vec::with_capacity(sets.iter().map(Bits::count).sum());
-        out.extend(self.order.iter().copied().filter(|id| sets[id.drive()].has(id.slot())));
+        // the order is long, and mostly little of it is found: each thread looks through a part of it
+        const PART: usize = 64 << 10;
+        if self.order.len() < 2 * PART {
+            out.extend(self.order.iter().copied().filter(hit));
+            return out;
+        }
+        let order = &self.order;
+        let found: Vec<Mutex<Vec<Id>>> = order.chunks(PART).map(|_| Mutex::default()).collect();
+        pool.run(found.len(), &|p: usize| {
+            let part = &order[p * PART..((p + 1) * PART).min(order.len())];
+            *found[p].lock().unwrap() = part.iter().copied().filter(hit).collect();
+        });
+        found.into_iter().for_each(|f| out.append(&mut f.into_inner().unwrap()));
         out
     }
 
@@ -669,6 +682,42 @@ mod tests {
     fn same_folder(s: &Store, w: &[Id]) -> bool {
         let f = |id: Id| s.drives[id.drive()].folder(id.slot()).to_ascii_lowercase();
         f(w[0]) == f(w[1])
+    }
+
+    /// New folders and folders that go away are put in place one by one; a folder that moves makes everything sort
+    /// again. Either way the order by path must hold.
+    #[test]
+    fn path_order_holds_when_folders_come_go_and_move() {
+        let items = fake::items(5_000, 3);
+        let mut s = Store::new();
+        s.put("C:", vec![Index::build(fake::volume(&items), "C:", &[])]);
+        let q = Query::parse("*");
+        let sorted = |s: &mut Store, what: &str| {
+            let got = s.find(&q, Sort::Path);
+            assert_eq!(got.len(), s.len(), "{what}");
+            for w in got.windows(2) {
+                let o = compare(&s.drives, Sort::Path, w[0], w[1]);
+                let (a, b) = (s.path(w[0]), s.path(w[1]));
+                assert!(o == Ordering::Less || same_folder(s, w), "{what}: {} | {}", String::from_utf8_lossy(&a), String::from_utf8_lossy(&b));
+            }
+        };
+        let one = |rec: u32, parent: u32, name: &str, dir: bool| State { rec, dir, size: 1, mtime: 1, names: vec![(parent, name.into())] };
+        let gone = |rec: u32| State { rec, ..Default::default() };
+        sorted(&mut s, "at first");
+        s.apply("C:", &[one(9000, 5, "Mmm new", true), one(9001, 9000, "inner", true), one(9002, 9001, "a.txt", false), one(9003, 9000, "b.txt", false)]);
+        sorted(&mut s, "new folders");
+        s.apply("C:", &[gone(9002), gone(9001)]);
+        sorted(&mut s, "a folder went away");
+        // a folder that has something in it
+        let full = items.iter().find(|i| i.3 && items.iter().any(|k| k.1 == i.0)).unwrap();
+        s.apply("C:", &[one(full.0, full.1, "Aaa other name", true)]);
+        sorted(&mut s, "another name");
+        s.apply("C:", &[one(full.0, 9000, "Zzz moved", true)]);
+        sorted(&mut s, "moved");
+        s.apply("C:", &[one(9100, 9200, "early.txt", false)]);
+        sorted(&mut s, "a file without its folder");
+        s.apply("C:", &[one(9200, 5, "Late", true)]);
+        sorted(&mut s, "the folder came");
     }
 
     #[test]

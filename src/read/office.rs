@@ -14,7 +14,11 @@ struct Pack<'a> {
 impl Pack<'_> {
     fn read(&mut self, i: &Item) -> Result<String, Why> {
         let b = self.zip.unpack(i, self.left)?;
-        self.left -= b.len();
+        self.left = self.left.saturating_sub(b.len());
+        // nearly always it is UTF-8 without a mark at the start, and then the bytes are the text: no second copy
+        if !b.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            return String::from_utf8(b).or_else(|e| Ok(plain::decode(e.as_bytes()).into_owned()));
+        }
         Ok(plain::decode(&b).into_owned())
     }
 

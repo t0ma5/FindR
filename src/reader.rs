@@ -241,13 +241,19 @@ fn look(s: &Shared, now: &Now, file: u32, path: &str) {
     };
     let stopped = || s.job.load(Ordering::Relaxed) != now.id;
     // a large file takes its time: said again now and then, so that it isn't taken for one that hangs
-    let last = Cell::new(Instant::now());
-    let alive = || {
-        if last.get().elapsed() > SIGN_OF_LIFE {
-            last.set(Instant::now());
-            say(START, &head);
-        }
+    let sign: std::rc::Rc<dyn Fn()> = {
+        let (last, head) = (Cell::new(Instant::now()), head.clone());
+        std::rc::Rc::new(move || {
+            if last.get().elapsed() > SIGN_OF_LIFE {
+                last.set(Instant::now());
+                say(START, &head);
+            }
+        })
     };
+    let alive = || (*sign)();
+    // also while one long read from a slow drive goes on, where nothing else is called
+    let during = sign.clone();
+    read::while_reading(Some(Box::new(move || (*during)())));
     let mut problem = Problem::None;
     let mut told = |r: Result<(), Why>| {
         if let Err(w) = &r {
@@ -365,6 +371,7 @@ fn look(s: &Shared, now: &Now, file: u32, path: &str) {
             hit(None);
         }
     }
+    read::while_reading(None);
     head.push(problem as u8);
     say(DONE, &head);
 }

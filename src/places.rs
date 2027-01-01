@@ -170,7 +170,14 @@ pub fn follow_folder(path: &str, exclude: &[String], daily: bool, stop: &dyn Fn(
     let path = path.trim_end_matches('\\');
     let there = || std::fs::metadata(sys::long(&format!("{path}\\"))).is_ok_and(|m| m.is_dir());
     let mut said_gone = false;
+    // how often in a row more changed than Windows could tell
+    let mut floods = 0usize;
     while !stop() {
+        // Then everything is read again. A folder that is this busy all the time would be read without end, so the
+        // breaks get longer.
+        if floods > 0 {
+            pause([2, 5, 15, 60, 300][floods.min(5) - 1], stop);
+        }
         if !there() {
             if !said_gone {
                 said_gone = true;
@@ -206,6 +213,7 @@ pub fn follow_folder(path: &str, exclude: &[String], daily: bool, stop: &dyn Fn(
             };
             match news {
                 Ok(None) => {
+                    floods = 0;
                     if !there() || daily && read_at < sys::now_and_last_three().1 {
                         break;
                     }
@@ -221,8 +229,10 @@ pub fn follow_folder(path: &str, exclude: &[String], daily: bool, stop: &dyn Fn(
                         }
                     }
                     if missed || changes.len() > 20_000 {
+                        floods += 1;
                         break;
                     }
+                    floods = 0;
                     let folders = look_again(path, &changes, exclude);
                     if !folders.is_empty() {
                         tell(Event::Folders(path.to_string(), folders));
@@ -230,7 +240,7 @@ pub fn follow_folder(path: &str, exclude: &[String], daily: bool, stop: &dyn Fn(
                 }
                 // too much at once for Windows to tell, or the drive went away
                 _ => {
-                    pause(2, stop);
+                    floods += 1;
                     break;
                 }
             }
@@ -282,6 +292,8 @@ pub fn read_list(file: &str, text: &str) -> io::Result<Vec<Index>> {
     struct Root {
         tree: Tree,
         known: HashMap<String, u32>,
+        /// Files of a list that doesn't say what is a folder, by path in small letters.
+        files: HashMap<String, u32>,
         /// Sizes the list gives for folders, by record.
         given: HashMap<u32, u64>,
     }
@@ -294,7 +306,7 @@ pub fn read_list(file: &str, text: &str) -> io::Result<Vec<Index>> {
         let r = match roots.iter().position(|r| r.0.eq_ignore_ascii_case(root)) {
             Some(i) => i,
             None => {
-                roots.push((root.to_string(), Root { tree: Tree::new(), known: HashMap::new(), given: HashMap::new() }));
+                roots.push((root.to_string(), Root { tree: Tree::new(), known: HashMap::new(), files: HashMap::new(), given: HashMap::new() }));
                 roots.len() - 1
             }
         };
@@ -318,7 +330,15 @@ pub fn read_list(file: &str, text: &str) -> io::Result<Vec<Index>> {
             at = match r.known.get(&so_far) {
                 Some(&rec) => rec,
                 None => {
-                    let rec = r.tree.add(at, &Entry { name: part.as_bytes().into(), dir: true, size: 0, mtime: 0 });
+                    let rec = match r.files.remove(&so_far) {
+                        // it was taken for a file, but something lies in it: not a second entry for the folder
+                        Some(rec) => {
+                            r.tree.0.flags[rec as usize] |= DIR;
+                            r.given.insert(rec, r.tree.0.size[rec as usize]);
+                            rec
+                        }
+                        None => r.tree.add(at, &Entry { name: part.as_bytes().into(), dir: true, size: 0, mtime: 0 }),
+                    };
                     r.known.insert(so_far.clone(), rec);
                     rec
                 }
@@ -335,6 +355,8 @@ pub fn read_list(file: &str, text: &str) -> io::Result<Vec<Index>> {
         if dir {
             r.known.insert(so_far, rec);
             r.given.insert(rec, number(size));
+        } else if attributes.is_none() {
+            r.files.insert(so_far, rec);
         }
     }
     Ok(roots
@@ -405,6 +427,16 @@ mod tests {
         assert_eq!((size("a, b"), size("Empty"), size("E:")), (1234, 700, 1934));
         assert!(x[1].size(1) == 5_000_000_000 && x[1].offline);
         assert!(read_list("l.efu", "hello").is_err());
+    }
+
+    /// A list that doesn't say what is a folder, and names a folder before what lies in it.
+    #[test]
+    fn lists_without_attributes_have_each_folder_once() {
+        let text = "Filename,Size\r\nE:\\docs,10\r\nE:\\docs\\a.txt,5\r\nE:\\b.txt,7\r\n";
+        let x = read_list("l.csv", text).unwrap();
+        assert_eq!(paths(&x[0]), ["E:", "E:\\b.txt", "E:\\docs", "E:\\docs\\a.txt"]);
+        let docs = (0..x[0].len()).find(|&i: &usize| x[0].names.get(i) == b"docs").unwrap();
+        assert!(x[0].is_dir(docs) && x[0].size(docs) == 10);
     }
 
     /// Changes a real folder and compares what was followed with a fresh walk.

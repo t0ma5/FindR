@@ -95,9 +95,36 @@ enum Kind {
     Old,
 }
 
-fn ending(name: &str) -> String {
+/// The ending of a file name in small letters. It needs no memory of its own: this is asked for every name that
+/// a search finds.
+#[derive(Clone, Copy)]
+struct Ending([u8; 16], usize);
+
+impl Ending {
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0[..self.1]).unwrap_or_default()
+    }
+}
+
+fn ending(name: &str) -> Ending {
     let file = name.rsplit(['\\', '/']).next().unwrap_or_default();
-    file.rsplit_once('.').map_or(String::new(), |(_, e)| e.to_ascii_lowercase())
+    let e = file.rsplit_once('.').map_or("", |(_, e)| e);
+    let mut b = [0u8; 16];
+    // no ending that is known here is longer
+    let Some(room) = b.get_mut(..e.len()) else { return Ending(b, 0) };
+    room.copy_from_slice(e.as_bytes());
+    room.make_ascii_lowercase();
+    Ending(b, e.len())
+}
+
+/// If `word` is one of the words of `list`, which has a blank before and after each.
+fn listed(list: &str, word: &str) -> bool {
+    let mut b = [b' '; 18];
+    if word.is_empty() || word.len() > 16 {
+        return false;
+    }
+    b[1..word.len() + 1].copy_from_slice(word.as_bytes());
+    std::str::from_utf8(&b[..word.len() + 2]).is_ok_and(|w| list.contains(w))
 }
 
 const PLAIN: &str = " txt text md markdown rst adoc org log csv tsv json jsonl json5 ini cfg conf config \
@@ -122,8 +149,8 @@ fn kind(name: &str) -> Option<Kind> {
         "rtf" => Kind::Rtf,
         "pdf" => Kind::Pdf,
         "doc" | "dot" | "xls" | "xlt" | "ppt" | "pps" => Kind::Old,
-        e if PLAIN.contains(&format!(" {e} ")) => Kind::Plain,
-        e if XML.contains(&format!(" {e} ")) => Kind::Xml,
+        e if listed(PLAIN, e) => Kind::Plain,
+        e if listed(XML, e) => Kind::Xml,
         _ => return None,
     })
 }
@@ -151,7 +178,7 @@ fn pack(name: &str) -> Option<Pack> {
         "rar" | "cbr" => Pack::Rar,
         "7z" | "cb7" => Pack::Seven,
         "tar" | "cbt" | "tgz" | "tbz" | "tbz2" | "txz" | "tzst" => Pack::Tar,
-        "gz" | "bz2" | "xz" | "zst" if ending(name.rsplit_once('.')?.0) == "tar" => Pack::Tar,
+        "gz" | "bz2" | "xz" | "zst" if ending(name.rsplit_once('.')?.0).as_str() == "tar" => Pack::Tar,
         "cab" => Pack::Cab,
         "iso" => Pack::Iso,
         _ => return None,
@@ -173,8 +200,19 @@ pub fn has_meta(name: &str) -> bool {
     const MEDIA: &str = " mp3 m4a m4b aac flac wma wav ogg oga opus aif aiff mp4 m4v mov avi mkv webm wmv asf mpg mpeg \
         3gp 3g2 ts mts m2ts jpg jpeg jpe jfif tif tiff png heic heif avif webp dng cr2 cr3 nef nrw arw orf rw2 raf \
         pef srw ";
-    let media = MEDIA.contains(&format!(" {} ", ending(name))) && !ending(name).is_empty();
+    let media = listed(MEDIA, ending(name).as_str());
     media || matches!(kind(name), Some(k) if !matches!(k, Kind::Plain | Kind::Html | Kind::Xml | Kind::Rtf))
+}
+
+thread_local! {
+    /// Called between the parts of a long read.
+    static BETWEEN_READS: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Sets what this thread calls while it reads a file from the disk. A large file on a slow drive takes its time, and
+/// whoever watches must not take that for a file that hangs.
+pub fn while_reading(f: Option<Box<dyn Fn()>>) {
+    BETWEEN_READS.with(|b| *b.borrow_mut() = f);
 }
 
 /// Where the bytes come from: a file on the disk, or something already unpacked.
@@ -196,12 +234,19 @@ impl<'a> Source<'a> {
     fn read_at(&self, at: u64, buf: &mut [u8]) -> Result<usize, Why> {
         match self {
             Source::File(f) => {
+                const PART: usize = 4 << 20;
                 let mut n = 0;
                 while n < buf.len() {
                     let Some(from) = at.checked_add(n as u64) else { break };
-                    match f.seek_read(&mut buf[n..], from) {
+                    let end = buf.len().min(n + PART);
+                    match f.seek_read(&mut buf[n..end], from) {
                         Ok(0) => break,
-                        Ok(k) => n += k,
+                        Ok(k) => {
+                            n += k;
+                            if n < buf.len() {
+                                BETWEEN_READS.with(|b| b.borrow().iter().for_each(|f| f()));
+                            }
+                        }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                         Err(e) => return Err(e.into()),
                     }
@@ -219,7 +264,10 @@ impl<'a> Source<'a> {
 
     /// `len` bytes, or Broken when there are fewer.
     fn part(&self, at: u64, len: usize) -> Result<Vec<u8>, Why> {
-        if at.checked_add(len as u64).is_none_or(|end| self.len().map_or(true, |l| end > l)) {
+        let Some(end) = at.checked_add(len as u64) else { return Err(Why::Broken) };
+        // Asking how long the file is costs a call to Windows, and archives are read in many small parts. So it is
+        // asked only before a lot of memory is taken; for the others the read itself shows that something is missing.
+        if len > 1 << 20 && self.len().map_or(true, |l| end > l) {
             return Err(Why::Broken);
         }
         let mut v = vec![0; len];

@@ -389,6 +389,24 @@ fn all_readers(name: &str, b: &[u8]) -> bool {
     any
 }
 
+/// A part that is stored as it is and longer than its list says must not get past the limit: what is left of the
+/// limit for a document is counted by what came out.
+#[test]
+fn stored_parts_keep_to_the_limit() {
+    let mut b = zip(&[("word/document.xml", &[b' '; 100])]);
+    let list = b.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    b[list + 24..list + 28].copy_from_slice(&10u32.to_le_bytes());
+    let z = zip::Zip::open(Source::Bytes(&b)).unwrap();
+    let mut items = Vec::new();
+    z.each(&mut |i| {
+        items.push(i);
+        true
+    })
+    .unwrap();
+    assert!(matches!(z.unpack(&items[0], 50), Err(Why::TooLarge)));
+    assert_eq!(z.unpack(&items[0], 100).map(|v| v.len()).map_err(|e| format!("{e:?}")), Ok(100));
+}
+
 #[test]
 fn broken_files_are_harmless() {
     let form = "6 0 obj << /Subtype /Form >> stream\n/X Do\nendstream";

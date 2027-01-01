@@ -216,7 +216,14 @@ pub fn html(s: &str, out: &mut Out) {
     const INSIDE: &str = " a b i u em strong span font sub sup small big code tt mark abbr acronym s strike del ins \
         wbr q kbd var samp cite dfn bdi bdo ruby ";
     let gap = |name: &str, out: &mut Out| {
-        if name.len() > 7 || !INSIDE.contains(&format!(" {} ", name.to_ascii_lowercase())) {
+        // in small letters, without asking for memory for every tag
+        let mut b = [0u8; 8];
+        let small = b.get_mut(..name.len()).map(|b: &mut [u8]| {
+            b.copy_from_slice(name.as_bytes());
+            b.make_ascii_lowercase();
+            &*b
+        });
+        if !small.and_then(|b: &[u8]| std::str::from_utf8(b).ok()).is_some_and(|n: &str| super::listed(INSIDE, n)) {
             out.gap('\n');
         }
     };

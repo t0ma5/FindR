@@ -655,17 +655,29 @@ fn by_name(x: &Index, pool: &mut Pool, word: &[u8], keep: &(dyn Fn(usize) -> boo
     let mut set = Bits::new(x.len());
     let out = Shared(set.0.as_mut_ptr());
     let out = &out;
-    pool.run(x.len().div_ceil(PART), &|p| {
-        let (from, to) = (p * PART, ((p + 1) * PART).min(x.len()));
-        // SAFETY: parts start at multiples of 64, so each word belongs to one thread
-        scan(&x.names, from, to, word, |i| unsafe { out.or(i, keep(i)) });
-    });
-    scan(&x.plain, 0, x.plain.len(), word, |k| {
-        let i = x.plain_slot[k] as usize;
-        if keep(i) {
-            set.add(i);
+    // The plain copies of names with other letters are looked through by the same threads. Their slots lie all
+    // over the set, so what is found there is noted and set at the end.
+    let names = x.len().div_ceil(PART);
+    let plain: std::sync::Mutex<Vec<u32>> = Default::default();
+    pool.run(names + x.plain.len().div_ceil(PART), &|p: usize| {
+        if p < names {
+            let (from, to) = (p * PART, ((p + 1) * PART).min(x.len()));
+            // SAFETY: parts start at multiples of 64, so each word belongs to one thread
+            scan(&x.names, from, to, word, |i| unsafe { out.or(i, keep(i)) });
+            return;
+        }
+        let (from, to) = ((p - names) * PART, ((p - names + 1) * PART).min(x.plain.len()));
+        let mut found = Vec::new();
+        scan(&x.plain, from, to, word, |k| {
+            if keep(x.plain_slot[k] as usize) {
+                found.push(x.plain_slot[k]);
+            }
+        });
+        if !found.is_empty() {
+            plain.lock().unwrap().append(&mut found);
         }
     });
+    plain.into_inner().unwrap().into_iter().for_each(|i: u32| set.add(i as usize));
     set
 }
 
@@ -708,6 +720,14 @@ fn find(x: &Index, pool: &mut Pool, a: &Atom) -> Bits {
             s
         }
         Pattern::Glob(pat, part) => by_name(x, pool, part, &|i| glob(pat, x.search_name(i))),
+        // many endings, as "kind:picture" has: one pass over the names that tries each, not a pass for each
+        Pattern::Ext(list) if list.len() > 1 => {
+            let wants: Vec<Vec<u8>> = list.iter().map(|e: &Vec<u8>| [b".", &e[..]].concat()).collect();
+            by_test(x, pool, &|i: usize| {
+                let name = x.search_name(i);
+                !x.is_dir(i) && wants.iter().any(|w: &Vec<u8>| ends(name, w))
+            })
+        }
         Pattern::Ext(list) => {
             let mut s = Bits::new(x.len());
             for e in list {
@@ -862,6 +882,7 @@ mod tests {
                 "report\\img", "c:\\re", "\\lib", "lib\\", "!e", "zzzz", "c:", "img_1", "a|b|c|zz", "*", "?",
                 "xreportcutecatcafephotoimgindexmodule", "case:CAT", "case:cat", "accents:cafe", "accents:CAFÉ",
                 "case:accents:\"Cute Cat\"", "size:>1kb", "!size:<1gb", "dm:<2020", "cute near:3 cat", "cat near:1 photo",
+                "ext:jpg", "ext:txt;json;rs;Pdf", "kind:picture", "!kind:document", "kind:music report",
             ] {
                 let q = Query::parse(text);
                 let got = search(&x, &mut pool, &q).unwrap();

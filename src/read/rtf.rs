@@ -150,7 +150,7 @@ pub fn text(b: &[u8], out: &mut Out) -> Result<(), Why> {
                     "ldblquote" => out.push("“"),
                     "rdblquote" => out.push("”"),
                     "fldrslt" => {}
-                    w if w.len() > 3 && HIDDEN.contains(&format!(" {w} ")) => g.hidden = true,
+                    w if w.len() > 3 && super::listed(HIDDEN, w) => g.hidden = true,
                     _ => {}
                 }
                 continue;
