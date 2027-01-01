@@ -4,6 +4,7 @@
 //! there, unpacking stops at a limit, and broken files give an error and no panic.
 //! Files are only read. Those that are not really on this PC (cloud files) are left alone.
 
+mod archive;
 mod font;
 mod inflate;
 mod markup;
@@ -127,13 +128,39 @@ fn kind(name: &str) -> Option<Kind> {
     })
 }
 
-fn is_rar(name: &str) -> bool {
-    matches!(ending(name).as_str(), "rar" | "cbr")
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Pack {
+    Zip,
+    Rar,
+    Seven,
+    /// Also when packed with something else.
+    Tar,
+    Cab,
+    Iso,
 }
 
-/// By the ending: ZIP and RAR files, also comic books. Office files are ZIP files too, but don't count.
+/// The endings of all archives. Those in the second line count only behind ".tar", see `is_archive`.
+pub const ARCHIVES: &[&str] = &[
+    "zip", "cbz", "rar", "cbr", "7z", "cb7", "tar", "cbt", "tgz", "tbz", "tbz2", "txz", "tzst", "cab", "iso",
+    "gz", "bz2", "xz", "zst",
+];
+
+fn pack(name: &str) -> Option<Pack> {
+    Some(match ending(name).as_str() {
+        "zip" | "cbz" => Pack::Zip,
+        "rar" | "cbr" => Pack::Rar,
+        "7z" | "cb7" => Pack::Seven,
+        "tar" | "cbt" | "tgz" | "tbz" | "tbz2" | "txz" | "tzst" => Pack::Tar,
+        "gz" | "bz2" | "xz" | "zst" if ending(name.rsplit_once('.')?.0) == "tar" => Pack::Tar,
+        "cab" => Pack::Cab,
+        "iso" => Pack::Iso,
+        _ => return None,
+    })
+}
+
+/// By the ending, like `ARCHIVES`. Office files are ZIP files too, but don't count.
 pub fn is_archive(name: &str) -> bool {
-    is_rar(name) || matches!(ending(name).as_str(), "zip" | "cbz")
+    pack(name).is_some()
 }
 
 /// By the ending: files that `text` can try.
@@ -371,20 +398,32 @@ fn document(kind: Kind, src: Source, out: &mut Out) -> Result<(), Why> {
     }
 }
 
-/// Names, sizes and dates in an archive, in its own order. `tell` gives false to stop.
-pub fn names(path: &str, tell: &mut dyn FnMut(Entry) -> bool) -> Result<(), Why> {
-    let file = win::open(path)?;
-    list(is_rar(path), Source::File(&file), tell)
+/// What it really is. Comic books often have the wrong ending.
+fn real(pack: Pack, src: Source) -> Result<Pack, Why> {
+    let mut head = [0; 6];
+    src.read_at(0, &mut head)?;
+    Ok(match &head {
+        b"Rar!\x1A\x07" => Pack::Rar,
+        b"7z\xBC\xAF\x27\x1C" => Pack::Seven,
+        h if h.starts_with(b"PK\x03\x04") => Pack::Zip,
+        _ => pack,
+    })
 }
 
-fn list(rar: bool, src: Source, tell: &mut dyn FnMut(Entry) -> bool) -> Result<(), Why> {
-    // comic books often have the wrong one of the two endings
-    let mut head = [0; 4];
-    src.read_at(0, &mut head)?;
-    if if rar { &head != b"PK\x03\x04" } else { &head == b"Rar!" } {
-        return rar::names(src, tell);
+/// Names, sizes and dates in an archive, in its own order. `tell` gives false to stop.
+/// A packed tar has to be unpacked for that, as a whole.
+pub fn names(path: &str, tell: &mut dyn FnMut(Entry) -> bool) -> Result<(), Why> {
+    let pack = pack(path).ok_or(Why::Unsupported)?;
+    let file = win::open(path)?;
+    list(pack, Source::File(&file), tell)
+}
+
+fn list(pack: Pack, src: Source, tell: &mut dyn FnMut(Entry) -> bool) -> Result<(), Why> {
+    match real(pack, src)? {
+        Pack::Zip => zip::Zip::open(src)?.each(&mut |i| tell(i.entry)),
+        Pack::Rar => rar::names(src, tell),
+        p => archive::each(p, src, &mut |e, _| Ok(tell(e))),
     }
-    zip::Zip::open(src)?.each(&mut |i| tell(i.entry))
 }
 
 /// The text of a document, in pieces and in order. A piece ends between two words, `tell` gives false to stop.
@@ -404,22 +443,25 @@ pub fn texts_in(
     want: &dyn Fn(&Entry) -> bool,
     tell: &mut dyn FnMut(&Entry, Result<&str, Why>) -> bool,
 ) -> Result<(), Why> {
+    let pack = pack(path).ok_or(Why::Unsupported)?;
     let file = win::open(path)?;
-    inside(is_rar(path), Source::File(&file), want, tell)
+    inside(pack, Source::File(&file), want, tell)
+}
+
+/// The most that all files of an archive may hold together. A small one can't have gigabytes in it, unless it is made
+/// to do harm.
+fn most_inside(len: u64) -> u64 {
+    len.saturating_mul(50).saturating_add(1 << 30)
 }
 
 fn inside(
-    rar: bool,
+    pack: Pack,
     src: Source,
     want: &dyn Fn(&Entry) -> bool,
     tell: &mut dyn FnMut(&Entry, Result<&str, Why>) -> bool,
 ) -> Result<(), Why> {
-    let mut head = [0; 4];
-    src.read_at(0, &mut head)?;
-    let rar = if rar { &head != b"PK\x03\x04" } else { &head == b"Rar!" };
     let want = |e: &Entry| !e.dir && is_document(&e.name) && want(e);
-    // all documents together: a small archive can't have gigabytes in it, unless it is made to do harm
-    let mut left = src.len()?.saturating_mul(50).saturating_add(1 << 30);
+    let mut left = most_inside(src.len()?);
     let mut one = |e: &Entry, data: Result<Vec<u8>, Why>| {
         let r = data.and_then(|d| {
             left = left.saturating_sub(d.len() as u64);
@@ -435,8 +477,9 @@ fn inside(
         let go = r.unwrap_or_else(|why| tell(e, Err(why)));
         if left == 0 { Err(Why::TooLarge) } else { Ok(go) }
     };
-    if rar {
-        return win::unpack_rar(src, &want, &mut one);
+    let pack = real(pack, src)?;
+    if pack != Pack::Zip {
+        return archive::each(pack, src, &mut |e, unpack| if want(&e) { one(&e, unpack()) } else { Ok(true) });
     }
     let z = zip::Zip::open(src)?;
     let mut end = Ok(());

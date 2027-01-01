@@ -1,6 +1,6 @@
-//! What Windows itself can read: fields of files, old Office files, and RAR.
+//! What Windows itself can read: fields of files, old Office files and locked PDF files.
 
-use super::{Entry, Meta, Out, Source, Why};
+use super::{Meta, Out, Why};
 use crate::sys::{long, wide};
 use std::ffi::{c_char, c_void};
 use std::fs::File;
@@ -37,7 +37,6 @@ extern "system" {
     fn FindFirstFileW(path: *const u16, out: *mut Found) -> H;
     fn FindClose(h: H) -> i32;
     fn GetModuleHandleW(name: *const u16) -> H;
-    fn LoadLibraryExW(name: *const u16, file: H, flags: u32) -> H;
     fn GetProcAddress(dll: H, name: *const c_char) -> H;
     fn MultiByteToWideChar(page: u32, flags: u32, s: *const u8, n: i32, out: *mut u16, max: i32) -> i32;
     fn TzSpecificLocalTimeToSystemTime(zone: *const c_void, t: *const [u16; 8], out: *mut [u16; 8]) -> i32;
@@ -351,153 +350,4 @@ pub fn meta(path: &str) -> Result<Meta, Why> {
         length: (s.number(AUDIO, 3) / 10_000_000) as u32,
         author: s.text(SUMMARY, 4),
     })
-}
-
-/// Functions of archiveint.dll, which is libarchive. It is loaded when the first RAR file is unpacked.
-struct Archive {
-    dll: H,
-    a: H,
-}
-
-impl Archive {
-    /// # Safety
-    /// `F` must be the type of the function.
-    unsafe fn get<F: Copy>(&self, name: &std::ffi::CStr) -> Result<F, Why> {
-        let p = GetProcAddress(self.dll, name.as_ptr());
-        if p.is_null() {
-            return Err(Why::Unsupported);
-        }
-        Ok(std::mem::transmute_copy(&p))
-    }
-}
-
-impl Drop for Archive {
-    fn drop(&mut self) {
-        if let Ok(free) = unsafe { self.get::<extern "C" fn(H) -> i32>(c"archive_read_free") } {
-            free(self.a);
-        }
-    }
-}
-
-struct Feed<'a> {
-    src: Source<'a>,
-    len: i64,
-    at: i64,
-    buf: Vec<u8>,
-}
-
-extern "C" fn feed_read(_: H, f: *mut Feed, out: *mut *const u8) -> isize {
-    let f = unsafe { &mut *f };
-    let n = f.src.read_at(f.at as u64, &mut f.buf);
-    unsafe { *out = f.buf.as_ptr() };
-    n.map_or(-1, |n| {
-        f.at += n as i64;
-        n as isize
-    })
-}
-
-extern "C" fn feed_skip(_: H, f: *mut Feed, n: i64) -> i64 {
-    let f = unsafe { &mut *f };
-    let n = n.clamp(0, f.len - f.at);
-    f.at += n;
-    n
-}
-
-extern "C" fn feed_seek(_: H, f: *mut Feed, by: i64, from: i32) -> i64 {
-    let f = unsafe { &mut *f };
-    let start = [0, f.at, f.len].get(from as usize).copied().unwrap_or(0);
-    f.at = start.saturating_add(by).clamp(0, f.len);
-    f.at
-}
-
-/// Unpacks the files that `want` picks, each in one piece. `tell` gives false to stop.
-pub fn unpack_rar(
-    src: Source,
-    want: &dyn Fn(&Entry) -> bool,
-    tell: &mut dyn FnMut(&Entry, Result<Vec<u8>, Why>) -> Result<bool, Why>,
-) -> Result<(), Why> {
-    const SYSTEM32_ONLY: u32 = 0x800;
-    const END: i32 = 1;
-    const WARNING: i32 = -20;
-    type Make = extern "C" fn() -> H;
-    type Set = extern "C" fn(H) -> i32;
-    type Long = extern "C" fn(H) -> i64;
-    type Read = extern "C" fn(H, *mut Feed, *mut *const u8) -> isize;
-    type Skip = extern "C" fn(H, *mut Feed, i64) -> i64;
-    type Seek = extern "C" fn(H, *mut Feed, i64, i32) -> i64;
-    let mut feed = Feed { src, len: src.len()? as i64, at: 0, buf: vec![0; 64 << 10] };
-    unsafe {
-        let dll = LoadLibraryExW(wide("archiveint.dll").as_ptr(), null_mut(), SYSTEM32_ONLY);
-        if dll.is_null() {
-            return Err(Why::Unsupported);
-        }
-        let mut x = Archive { dll, a: null_mut() };
-        x.a = x.get::<Make>(c"archive_read_new")?();
-        if x.a.is_null() {
-            return Err(Why::Unsupported);
-        }
-        let ok = x.get::<Set>(c"archive_read_support_format_rar")?(x.a) >= WARNING
-            && x.get::<Set>(c"archive_read_support_format_rar5")?(x.a) >= WARNING;
-        x.get::<extern "C" fn(H, Seek) -> i32>(c"archive_read_set_seek_callback")?(x.a, feed_seek);
-        type Open = extern "C" fn(H, *mut Feed, H, Read, Skip, H) -> i32;
-        let open = x.get::<Open>(c"archive_read_open2")?;
-        if !ok || open(x.a, &mut feed, null_mut(), feed_read, feed_skip, null_mut()) < WARNING {
-            return Err(Why::Broken);
-        }
-        let next = x.get::<extern "C" fn(H, *mut H) -> i32>(c"archive_read_next_header")?;
-        let data = x.get::<extern "C" fn(H, *mut u8, usize) -> isize>(c"archive_read_data")?;
-        let name = x.get::<extern "C" fn(H) -> *const u16>(c"archive_entry_pathname_w")?;
-        let size = x.get::<Long>(c"archive_entry_size")?;
-        let mtime = x.get::<Long>(c"archive_entry_mtime")?;
-        let mode = x.get::<extern "C" fn(H) -> u16>(c"archive_entry_filetype")?;
-        let locked = x.get::<Set>(c"archive_entry_is_encrypted")?;
-        loop {
-            let mut e = null_mut();
-            match next(x.a, &mut e) {
-                END => return Ok(()),
-                r if r < WARNING || e.is_null() => {
-                    let all = x.get::<Set>(c"archive_read_has_encrypted_entries")?(x.a) > 0;
-                    return Err(if all { Why::Password } else { Why::Broken });
-                }
-                _ => {}
-            }
-            let p = name(e);
-            if p.is_null() {
-                continue;
-            }
-            let n = (0..).take_while(|&i| *p.add(i) != 0).count();
-            let path = String::from_utf16_lossy(std::slice::from_raw_parts(p, n)).replace('/', "\\");
-            const FOLDER: u16 = 0o040000;
-            let entry = Entry {
-                name: path.trim_matches('\\').to_string(),
-                size: size(e).max(0) as u64,
-                mtime: mtime(e).clamp(0, u32::MAX as i64) as u32,
-                dir: mode(e) & 0o170000 == FOLDER,
-            };
-            if !want(&entry) {
-                continue;
-            }
-            let r = if locked(e) > 0 {
-                Err(Why::Password)
-            } else if entry.size > super::MOST as u64 {
-                Err(Why::TooLarge)
-            } else {
-                let mut v = Vec::new();
-                let mut part = vec![0u8; 64 << 10];
-                loop {
-                    match data(x.a, part.as_mut_ptr(), part.len()) {
-                        0 => break Ok(v),
-                        n if n < 0 => break Err(Why::Broken),
-                        n => v.extend_from_slice(&part[..(n as usize).min(part.len())]),
-                    }
-                    if v.len() > super::MOST {
-                        break Err(Why::TooLarge);
-                    }
-                }
-            };
-            if !tell(&entry, r)? {
-                return Ok(());
-            }
-        }
-    }
 }

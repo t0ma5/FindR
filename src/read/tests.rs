@@ -36,7 +36,7 @@ fn ok(s: &str) -> Result<String, String> {
 
 fn entries(name: &str, b: &[u8]) -> Result<Vec<Entry>, String> {
     let mut v = Vec::new();
-    list(is_rar(name), Source::Bytes(b), &mut |e| {
+    list(pack(name).unwrap(), Source::Bytes(b), &mut |e| {
         v.push(e);
         true
     })
@@ -65,6 +65,8 @@ fn pdf(code: &str, font: &str, more: &str) -> Vec<u8> {
 #[test]
 fn endings() {
     assert!(is_archive(r"C:\a\b.ZIP") && is_archive("x.cbr") && !is_archive("x.docx") && !is_archive("zip"));
+    assert!(is_archive("a.7z") && is_archive("a.b.TAR.gz") && is_archive("a.tgz") && !is_archive("a.gz"));
+    assert!(ARCHIVES.iter().all(|e| is_archive(&format!("a.tar.{e}"))));
     assert!(is_document("a.TXT") && is_document("a.b.pdf") && !is_document("a.exe") && !is_document(r"a.txt\b"));
     assert!(has_meta("a.mp3") && has_meta("a.docx") && !has_meta("a.txt") && !has_meta("a"));
 }
@@ -110,7 +112,7 @@ fn stops_when_told() {
     assert_eq!(n, 1);
     let z = zip(&[("a.txt", b"one"), ("b.txt", b"two")]);
     n = 0;
-    inside(false, Source::Bytes(&z), &|_| true, &mut |_, _| {
+    inside(Pack::Zip, Source::Bytes(&z), &|_| true, &mut |_, _| {
         n += 1;
         false
     })
@@ -220,7 +222,7 @@ fn documents_in_zip() {
     let two = word("two");
     let z = zip(&[("a.txt", b"one"), ("no.exe", b"MZ"), ("b/c.docx", &two), ("bad.docx", b"??"), ("skip.txt", b"x")]);
     let mut all = Vec::new();
-    inside(false, Source::Bytes(&z), &|e| e.name != "skip.txt", &mut |e, r| {
+    inside(Pack::Zip, Source::Bytes(&z), &|e| e.name != "skip.txt", &mut |e, r| {
         all.push(format!("{}: {:?}", e.name, r.map(str::trim)));
         true
     })
@@ -248,6 +250,58 @@ fn names_in_rar() {
     assert_eq!((e.len(), e[0].name.as_str(), e[0].size, e[0].dir), (1, "xä", 5, false));
     let locked = [b"Rar!\x1A\x07\x00", &head(0x73, 0x80, 13)[..], &[0; 20]].concat();
     assert_eq!(entries("x.rar", &locked), Err("Password".into()));
+}
+
+/// A tar with files only.
+fn tar(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut b = Vec::new();
+    for (name, data) in files {
+        let mut h = [0u8; 512];
+        let mut put = |at: usize, s: &[u8]| h[at..at + s.len()].copy_from_slice(s);
+        put(0, name.as_bytes());
+        put(100, b"0000644\0");
+        put(124, format!("{:011o}\0{:011o}\0", data.len(), 1_600_000_000).as_bytes());
+        put(148, b"        0");
+        put(257, b"ustar\x0000");
+        let sum: u32 = h.iter().map(|&b| b as u32).sum();
+        h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        b.extend(h);
+        b.extend(*data);
+        b.resize(b.len().next_multiple_of(512), 0);
+    }
+    b.resize(b.len() + 1024, 0);
+    b
+}
+
+#[test]
+fn other_archives() {
+    let t = tar(&[("./a/b.txt", b"one"), ("a/c.docx", &word("two")), ("ä.txt", b"three")]);
+    let e = match entries("x.tar", &t) {
+        // a Windows without the library
+        Err(e) if e == "Unsupported" => return,
+        e => e.unwrap(),
+    };
+    let all: Vec<_> = e.iter().map(|e| (e.name.as_str(), e.size, e.mtime, e.dir)).collect();
+    let size = word("two").len() as u64;
+    let date = 1_600_000_000;
+    assert_eq!(all, [(r"a\b.txt", 3, date, false), (r"a\c.docx", size, date, false), ("ä.txt", 5, date, false)]);
+    let mut all = Vec::new();
+    inside(Pack::Tar, Source::Bytes(&t), &|e| e.size != 3, &mut |e, r| {
+        all.push(format!("{}: {}", e.name, r.unwrap().trim()));
+        true
+    })
+    .unwrap();
+    assert_eq!(all, [r"a\c.docx: two", "ä.txt: three"]);
+    let mut n = 0;
+    list(Pack::Tar, Source::Bytes(&t), &mut |_| {
+        n += 1;
+        false
+    })
+    .unwrap();
+    assert_eq!(n, 1);
+    for name in ["x.7z", "x.cab", "x.iso", "x.tar"] {
+        assert!(entries(name, b"no such thing").is_err(), "{name}");
+    }
 }
 
 #[test]
@@ -319,7 +373,7 @@ fn all_readers(name: &str, b: &[u8]) -> bool {
     let mut any = false;
     if is_archive(name) {
         let _ = entries(name, b);
-        let _ = inside(is_rar(name), src, &|_| true, &mut |_, r| {
+        let _ = inside(pack(name).unwrap(), src, &|_| true, &mut |_, r| {
             any |= r.is_ok();
             true
         });
@@ -341,6 +395,7 @@ fn broken_files_are_harmless() {
     let samples = [
         ("a.zip", zip(&[("a/b.txt", b"hello"), ("c.docx", &word("two words"))])),
         ("a.rar", RAR5.to_vec()),
+        ("a.tar", tar(&[("a/b.txt", b"hello"), ("c.docx", &word("two words"))])),
         ("a.docx", word("some text")),
         ("a.pdf", pdf("q BT /F 9 Tf [(one) -300 (two)] TJ ET Q /X Do", FONT, form)),
         ("a.html", b"<html><p a='b'>x&amp;y<script>z</script><!-- c --></p>".to_vec()),
