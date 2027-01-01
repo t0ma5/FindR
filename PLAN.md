@@ -3,7 +3,7 @@
 Press a shortcut, type, see matching files and folders at once. Dark, light on memory, Windows ARM64 first.
 The program file is `findr.exe`.
 
-Status: milestone 0 done and passed (2027-01-01). Milestones 1 and 2 are in progress.
+Status (2027-01-01): milestones 0 and 1 are done. The window of milestone 2 works, and has to prove itself in daily use.
 
 ## Why build it
 
@@ -48,9 +48,29 @@ Measured on a Snapdragon X laptop, 16 GB: two drives with an exclude list, 881,9
 - Checked against a full walk of both drives: no file missing. Counts are within 20 of Everything's.
 - In 700,000 files, 15 had an older date. The 11 looked at are logs and data files that programs keep open. Windows writes
   their date to the file table late. The change journal should correct most of them in milestone 1.
-- Not tested: live changes, a start right after Windows boots, a very fragmented file table, drives with other cluster sizes.
-- To do in milestone 1: items are sorted with folders first, by depth. Moving a folder breaks that order, so it needs a
-  plan that doesn't cost a full rebuild.
+- Not tested: a very fragmented file table, drives with other cluster sizes.
+
+## Results of milestones 1 and 2
+
+Same laptop, same drives and exclude list. The service reads both drives at the same time.
+
+| What | Target | Measured |
+|---|---|---|
+| Shortcut to window ready for typing | under 50 ms | 21 to 30 ms, the very first time 88 ms |
+| Key press to new results | under 16 ms | 2 to 9 ms for 14 of 16 searches over 1.2 million names; `*e*` 15 ms, `a b c d e` 25 ms |
+| Private memory, window hidden | at most 70 MB | 56 MB app, 1.3 MB service |
+| Full read of both drives | under 3 s | 1.6 s, including building the index |
+| Processor time, window hidden | 0% | 0.2% of one core, app and service together over 20 s |
+| Program size | under 3 MB, without fonts | 0.9 MB, with fonts |
+
+- Without an exclude list there are 1.2 million names, and the app takes about 90 MB.
+- About 10,000 files made, renamed, moved, given more names and deleted: the index that followed along was the same as one
+  read fresh afterwards, and the same as the folder on the disk.
+- Two faults this test found: the list of names of a file with very many names can be old on the disk, so Windows is asked
+  for it instead. And the date of a folder changes without an entry in the journal, so folders are looked at when a
+  name in them comes or goes.
+- Not tested: a start right after Windows boots, a journal that has wrapped, copying to the clipboard, several screens with
+  different scaling, screen readers.
 
 ## Main decisions
 
@@ -85,8 +105,8 @@ as service (LocalSystem)            as app (normal user)
 - **Updates.** After a change the service reads the file's record again and sends how it looks now, rather than replaying
   events. So missed or doubled events do no harm.
 - **Index.** Flat arrays: name offset, parent, size, date, flags. Names in one UTF-8 block that also keeps invalid UTF-16
-  names. Paths are built from parents, so renaming a folder changes one entry. Sort orders are made when first used.
-- **Search.** NEON scan over the name block, split over the cores. Each new key cancels the old search. Upper and lower case
+  names. Parents are file record numbers, so renaming or moving a folder changes one entry. Sort orders are made when first used.
+- **Search.** NEON scan over the name block, split over the cores. Upper and lower case
   match for all letters. Accents and separators are ignored, see "Loose matching". Path matching marks matching folders
   first, then everything under them.
 
@@ -125,7 +145,7 @@ network indexes, run history. ReFS and FAT volumes come later, through the folde
 `two words` both · `a|b` either · `!word` not · `"exact words"` · `*.pdf` · `ext:jpg;png` · `file:` `folder:` ·
 `a\b` across folders · `size:>100mb` · `dm:today` `dm:>2026-01-01` · `cute near:6 cat` at most 6 words apart
 
-Regular expressions later, if missed.
+Not built yet: `size:`, `dm:`, `near:`, `case:` and `accents:`. Regular expressions later, if missed.
 
 **Loose matching**, always on: `cafe` finds `cafés`, and `"cute cat"` finds `cute-cat.jpg` and `cute_cat.png`. Without quotes
 the two words match those names anyway. It also means `uber` finds `über`; `case:` and `accents:` in front of a word make it
@@ -219,9 +239,9 @@ program and run with full rights. Setup is the one for daily use.
 
 0. **Proof.** *Done, passed.* Command-line program: read two drives, search with loose matching, print times, memory and
    item count. Compare names, sizes and dates with Everything. *Go on only if the memory, read and search targets hold.*
-1. **Live index.** *In progress.* Service, pipe, journal. Done when creating, renaming, moving and deleting 10,000 files
+1. **Live index.** *Done.* Service, pipe, journal. Done when creating, renaming, moving and deleting 10,000 files
    ends with the same index as a fresh read.
-2. **Window.** *In progress.* Shortcut, search field, list, sorting, open, show in folder, copy. Done when it can replace
+2. **Window.** *Built, in daily test.* Shortcut, search field, list, sorting, open, show in folder, copy. Done when it can replace
    Everything for a day.
 3. **Settings.** Settings page with exclusions, file lists and extra drives, all empty at first and set by hand. Rename,
    delete, full right-click menu, screen reader, saving results.

@@ -16,7 +16,9 @@ The plan and the measurements so far are in [PLAN.md](PLAN.md).
 
 FindR reads the list of files straight from the NTFS file table. That is fast, but Windows allows it only with admin rights.
 
-The window itself must not run as admin, because then every file you open from it would run as admin too. So a small Windows service reads the file table and sends names, sizes and dates to the window. The window runs as a normal program. Installing the service needs admin rights once.
+The window itself must not run as admin, because then every file you open from it would run as admin too. So a small Windows service reads the file table and sends names, sizes and dates to the window. The window runs as a normal program. Installing the service needs admin rights once: FindR offers it when it starts. `findr.exe uninstall`, run as admin, takes it away again.
+
+Folders can be left out with lines like `exclude = C:\Windows` in the settings file. The menu opens it.
 
 Only NTFS drives are supported for now.
 
@@ -41,10 +43,12 @@ A plain word also matches the folders above a file. Capital letters and accents 
 | Key | Does |
 |---|---|
 | Ctrl+Space | Show the window |
-| Down, Up | Move in the list without leaving the search field |
+| Down, Up, Page up, Page down | Move in the list without leaving the search field |
+| Tab | Go to the list and back. In the list, Shift and Ctrl select several |
 | Enter | Open |
 | Ctrl+Enter | Show in folder |
 | Ctrl+Shift+C | Copy the full path |
+| Ctrl+C in the list | Copy the files |
 | Esc | Hide the window |
 
 ## Privacy

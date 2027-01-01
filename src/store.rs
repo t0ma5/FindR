@@ -267,6 +267,16 @@ impl Store {
         self.ready = true;
     }
 
+    /// Sorts ahead of time, so the first key press doesn't have to wait for it.
+    pub fn warm(&mut self, sort: Sort) {
+        self.arrange(sort);
+    }
+
+    /// How many changes still have to find their place in the order.
+    pub fn backlog(&self) -> usize {
+        self.touched.len()
+    }
+
     /// Everything that matches, in ascending order.
     pub fn find(&mut self, q: &Query, sort: Sort) -> Vec<Id> {
         if q.is_empty() {

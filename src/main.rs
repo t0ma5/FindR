@@ -1,13 +1,32 @@
+//! findr                  the window
+//! findr --hidden         the same, but it waits for the shortcut
+//! findr install USER     copies the program and sets up the service (needs admin rights)
+//! findr uninstall        takes both away
+//! findr service USER     what Windows starts
 #![windows_subsystem = "windows"]
+
+mod ui;
+
+use findr_core::service;
+use std::io;
+
 fn main() {
-    let a: Vec<String> = std::env::args().collect();
-    let r = match a.get(1).map(String::as_str) {
-        Some("service") => findr_core::service::service(&a[2]),
-        Some("install") => findr_core::service::install(&a[2]),
-        Some("uninstall") => findr_core::service::uninstall(),
-        _ => Ok(()),
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let user = || args.get(1).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput));
+    let result = match args.first().map(String::as_str) {
+        Some("service") => user().and_then(|u| service::service(u)),
+        Some("install") => user().and_then(|u| service::install(u)),
+        Some("uninstall") => service::uninstall(),
+        Some("--hidden") => {
+            ui::run(true);
+            Ok(())
+        }
+        _ => {
+            ui::run(false);
+            Ok(())
+        }
     };
-    if let Err(e) = r {
+    if let Err(e) = result {
         std::process::exit(e.raw_os_error().unwrap_or(1));
     }
 }

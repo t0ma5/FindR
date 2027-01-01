@@ -6,6 +6,7 @@ pub mod ntfs;
 pub mod pool;
 pub mod search;
 pub mod service;
+pub mod settings;
 pub mod store;
 pub mod sys;
 pub mod wire;

@@ -1,0 +1,1306 @@
+//! The window: one search field, one list. Drawn with GDI, because Direct2D would load the graphics driver into the
+//! program and take more memory than the index of a small drive.
+//!
+//! Everything here runs on one thread. Windows can call `window_proc` again from inside almost any call, so the
+//! cells of `App` are never kept borrowed while one is made.
+
+mod ffi;
+mod text;
+
+use ffi::*;
+use findr_core::client::{self, Event};
+use findr_core::index::to_utf16;
+use findr_core::search::{marks, Query};
+use findr_core::settings::{self, Shortcut};
+use findr_core::store::{Id, Sort, Store};
+use findr_core::{service, sys};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
+use std::ptr::{null, null_mut};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use sys::wide;
+
+const CLASS: &str = "FindR.window";
+
+// colors are written as blue, green, red
+const BACK: u32 = 0x11_1111;
+const FORE: u32 = 0xE6_E6E6;
+const QUIET: u32 = 0x8C_8C8C;
+const LINE: u32 = 0x2C_2C2C;
+const SECOND: u32 = 0x1C_1C1C;
+
+const WM_EVENTS: u32 = 0x8001;
+const WM_SHOW: u32 = 0x8002;
+/// For measuring from outside: microseconds of the last search (0) or the last time the window opened (1).
+const WM_TOOK: u32 = 0x8003;
+
+const TIMER_REFRESH: usize = 1;
+const TIMER_NOTE: usize = 2;
+
+// heights and widths for 96 dpi
+const TOP: i32 = 60;
+const HEAD: i32 = 32;
+const ROW: i32 = 36;
+const STATUS: i32 = 32;
+const SIDE: i32 = 20;
+const EDGE: i32 = 5;
+const MENU: i32 = 56;
+
+#[derive(Clone, Copy)]
+struct Fonts {
+    search: H,
+    name: H,
+    name_bold: H,
+    note: H,
+    note_bold: H,
+    label: H,
+    button: H,
+}
+
+struct App {
+    window: Cell<H>,
+    edit: Cell<H>,
+    list: Cell<H>,
+    edit_proc: Cell<Option<Proc>>,
+    list_proc: Cell<Option<Proc>>,
+    dpi: Cell<i32>,
+    fonts: Cell<Option<Fonts>>,
+    logo: Cell<H>,
+    brushes: [H; 5],
+    store: RefCell<Store>,
+    query: RefCell<Query>,
+    rows: RefCell<Vec<Id>>,
+    sort: Cell<(Sort, bool)>,
+    events: Arc<Mutex<Vec<Event>>>,
+    failed: RefCell<BTreeMap<String, String>>,
+    no_service: Cell<bool>,
+    shortcut: Cell<Shortcut>,
+    taken: Cell<bool>,
+    /// The next keys become the shortcut.
+    capture: Cell<bool>,
+    swallow: Cell<bool>,
+    note: RefCell<String>,
+    refresh: Cell<bool>,
+    icons: RefCell<HashMap<String, i32>>,
+    images: Cell<H>,
+    install: Cell<Rect>,
+    took: [Cell<usize>; 2],
+}
+
+thread_local! {
+    static APP: App = App {
+        window: Cell::new(null_mut()),
+        edit: Cell::new(null_mut()),
+        list: Cell::new(null_mut()),
+        edit_proc: Cell::new(None),
+        list_proc: Cell::new(None),
+        dpi: Cell::new(96),
+        fonts: Cell::new(None),
+        logo: Cell::new(null_mut()),
+        brushes: [BACK, FORE, QUIET, LINE, SECOND].map(|c| unsafe { CreateSolidBrush(c) }),
+        store: RefCell::new(Store::new()),
+        query: RefCell::new(Query::default()),
+        rows: RefCell::new(Vec::new()),
+        sort: Cell::new((Sort::Date, true)),
+        events: Arc::default(),
+        failed: RefCell::default(),
+        no_service: Cell::new(false),
+        shortcut: Cell::new(Shortcut::DEFAULT),
+        taken: Cell::new(false),
+        capture: Cell::new(false),
+        swallow: Cell::new(false),
+        note: RefCell::default(),
+        refresh: Cell::new(false),
+        icons: RefCell::default(),
+        images: Cell::new(null_mut()),
+        install: Cell::new(Rect { left: 0, top: 0, right: 0, bottom: 0 }),
+        took: [Cell::new(0), Cell::new(0)],
+    };
+}
+
+/// Text on its way into a Windows call.
+fn utf16(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+fn inside(r: &Rect, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+fn down(key: i32) -> bool {
+    unsafe { GetKeyState(key) < 0 }
+}
+
+/// Draws one line of text, cut off with "…" where it doesn't fit.
+struct Pen {
+    dc: H,
+}
+
+impl Pen {
+    fn width(&self, s: &[u16]) -> i32 {
+        let mut p = Point::default();
+        unsafe { GetTextExtentPoint32W(self.dc, s.as_ptr(), s.len() as i32, &mut p) };
+        p.x
+    }
+
+    /// Runs of (text, font, color), from `x`, at most `max` wide, in the middle of `top` to `bottom`.
+    fn runs(&self, runs: &[(Vec<u16>, H, u32)], x: i32, max: i32, top: i32, bottom: i32) {
+        unsafe {
+            let mut widths = Vec::with_capacity(runs.len());
+            for (s, font, _) in runs {
+                SelectObject(self.dc, *font);
+                widths.push(self.width(s));
+            }
+            let whole = widths.iter().sum::<i32>() <= max;
+            let mut x = x;
+            let end = x + max;
+            for ((s, font, color), &w) in runs.iter().zip(&widths) {
+                SelectObject(self.dc, *font);
+                SetTextColor(self.dc, *color);
+                let mut size = Point::default();
+                GetTextExtentPoint32W(self.dc, [b'X' as u16].as_ptr(), 1, &mut size);
+                let y = top + (bottom - top - size.y) / 2;
+                let dots = [0x2026u16];
+                let room = end - x - if whole { 0 } else { self.width(&dots) };
+                if w <= room {
+                    TextOutW(self.dc, x, y, s.as_ptr(), s.len() as i32);
+                    x += w;
+                    continue;
+                }
+                let mut fit = 0;
+                let n = s.len() as i32;
+                GetTextExtentExPointW(self.dc, s.as_ptr(), n, room.max(0), &mut fit, null_mut(), &mut size);
+                // not in the middle of a letter that takes two units
+                if fit > 0 && (0xD800..0xDC00).contains(&s[fit as usize - 1]) {
+                    fit -= 1;
+                }
+                TextOutW(self.dc, x, y, s.as_ptr(), fit);
+                let part = self.width(&s[..fit as usize]);
+                TextOutW(self.dc, x + part, y, dots.as_ptr(), 1);
+                return;
+            }
+        }
+    }
+
+    fn plain(&self, s: &str, font: H, color: u32, r: Rect) {
+        self.runs(&[(utf16(s), font, color)], r.left, r.right - r.left, r.top, r.bottom);
+    }
+
+    fn right(&self, s: &str, font: H, color: u32, r: Rect) {
+        let s = utf16(s);
+        unsafe { SelectObject(self.dc, font) };
+        let x = r.left.max(r.right - self.width(&s));
+        self.runs(&[(s, font, color)], x, r.right - x, r.top, r.bottom);
+    }
+
+    /// Small labels in capitals. Gives the width.
+    fn label(&self, s: &str, font: H, color: u32, space: i32, x: i32, top: i32, bottom: i32) -> i32 {
+        let s = utf16(&s.to_uppercase());
+        unsafe {
+            SetTextCharacterExtra(self.dc, space);
+            SelectObject(self.dc, font);
+            let w = self.width(&s);
+            self.runs(&[(s, font, color)], x, w, top, bottom);
+            SetTextCharacterExtra(self.dc, 0);
+            w
+        }
+    }
+}
+
+/// Splits a text into runs of found and other letters.
+fn split(s: &str, q: &Query, fonts: [H; 2], colors: [u32; 2]) -> Vec<(Vec<u16>, H, u32)> {
+    let m = marks(q, s);
+    let mut out: Vec<(Vec<u16>, H, u32)> = Vec::new();
+    let mut last = None;
+    for (i, c) in s.char_indices() {
+        let on = m[i];
+        if last != Some(on) {
+            out.push((Vec::new(), fonts[on as usize], colors[on as usize]));
+            last = Some(on);
+        }
+        out.last_mut().unwrap().0.extend_from_slice(c.encode_utf16(&mut [0; 2]));
+    }
+    out
+}
+
+impl App {
+    fn dp(&self, n: i32) -> i32 {
+        (n * self.dpi.get() + 48) / 96
+    }
+
+    fn make_fonts(&self) {
+        let font = |size: i32, weight: i32| unsafe {
+            const DEFAULT_CHARSET: u32 = 1;
+            const CLEARTYPE: u32 = 5;
+            // All three files call themselves this, whatever their weight. Windows picks the right one by the weight.
+            let face = wide("Montserrat Thin");
+            CreateFontW(-self.dp(size), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE, 0, face.as_ptr())
+        };
+        let new = Fonts {
+            search: font(16, 400),
+            name: font(14, 400),
+            name_bold: font(14, 600),
+            note: font(13, 400),
+            note_bold: font(13, 600),
+            label: font(11, 500),
+            button: font(12, 500),
+        };
+        if let Some(f) = self.fonts.replace(Some(new)) {
+            for h in [f.search, f.name, f.name_bold, f.note, f.note_bold, f.label, f.button] {
+                unsafe { DeleteObject(h) };
+            }
+        }
+        let size = self.dp(24);
+        unsafe {
+            let icon = LoadImageW(GetModuleHandleW(null()), 1 as *const u16, 1, size, size, 0);
+            let old = self.logo.replace(icon);
+            if !old.is_null() {
+                DestroyIcon(old);
+            }
+            SendMessageW(self.edit.get(), 0x30, new.search as usize, 1);
+        }
+    }
+
+    fn client(&self) -> Rect {
+        let mut r = Rect::default();
+        unsafe { GetClientRect(self.window.get(), &mut r) };
+        r
+    }
+
+    fn layout(&self) {
+        let r = self.client();
+        if r.right == 0 {
+            return;
+        }
+        const NO_ZORDER_NO_ACTIVATE: u32 = 0x14;
+        let high = self.dp(24);
+        let left = self.dp(SIDE + 24 + 16);
+        let top = self.dp(TOP + HEAD) + 2;
+        let width = r.right - 2 * self.dp(EDGE);
+        unsafe {
+            let y = (self.dp(TOP) - high) / 2;
+            SetWindowPos(
+                self.edit.get(), null_mut(), left, y, r.right - left - self.dp(MENU), high, NO_ZORDER_NO_ACTIVATE,
+            );
+            // a short list is only as high as its rows: Windows draws a line beside the empty part
+            let room = (r.bottom - self.dp(STATUS) - 1 - top).max(0);
+            let rows = self.rows.borrow().len() as i64 * self.dp(ROW) as i64;
+            let high = rows.min(room as i64) as i32;
+            SetWindowPos(self.list.get(), null_mut(), self.dp(EDGE), top, width, high, NO_ZORDER_NO_ACTIVATE);
+            InvalidateRect(self.window.get(), null(), 0);
+        }
+        self.fit_column();
+    }
+
+    /// One column as wide as the list, so there is never a horizontal scroll bar.
+    fn fit_column(&self) {
+        let mut r = Rect::default();
+        unsafe {
+            GetClientRect(self.list.get(), &mut r);
+            SendMessageW(self.list.get(), 0x101E, 0, r.right as isize);
+        }
+    }
+
+    /// Left and right of the four columns, inside the list.
+    fn columns(&self, width: i32) -> [(i32, i32); 4] {
+        let gap = self.dp(16);
+        let left = self.dp(SIDE - EDGE) + self.dp(24) + self.dp(16);
+        let right = width - self.dp(SIDE - EDGE);
+        let date = (right - self.dp(160), right);
+        let size = (date.0 - gap - self.dp(80), date.0 - gap);
+        let rest = size.0 - gap - left;
+        let name = (left, left + rest * 45 / 100);
+        [name, (name.1 + gap, size.0 - gap), size, date]
+    }
+
+    /// Without the scroll bar, also when there is none, so that the columns don't move.
+    fn list_width(&self) -> i32 {
+        const WIDTH_OF_SCROLL_BAR: i32 = 2;
+        let bar = unsafe { GetSystemMetricsForDpi(WIDTH_OF_SCROLL_BAR, self.dpi.get() as u32) };
+        self.client().right - 2 * self.dp(EDGE) - bar
+    }
+
+    // ---- searching ----
+
+    fn typed(&self) -> String {
+        unsafe {
+            let n = GetWindowTextLengthW(self.edit.get());
+            let mut b = vec![0u16; n as usize + 1];
+            let n = GetWindowTextW(self.edit.get(), b.as_mut_ptr(), n + 1);
+            String::from_utf16_lossy(&b[..n as usize])
+        }
+    }
+
+    /// `again`: the same words, because files have changed. Then the selection and the place in the list stay.
+    fn search(&self, again: bool) {
+        let t = Instant::now();
+        let q = Query::parse(&self.typed());
+        let kept = if again { self.selected().first().copied() } else { None };
+        let (sort, turned) = self.sort.get();
+        let mut rows = self.store.borrow_mut().find(&q, sort);
+        if turned {
+            rows.reverse();
+        }
+        let n = rows.len();
+        let at = kept.and_then(|k| rows.iter().position(|r| *r == k));
+        *self.query.borrow_mut() = q;
+        *self.rows.borrow_mut() = rows;
+        self.took[0].set(t.elapsed().as_micros() as usize);
+
+        let list = self.list.get();
+        self.layout();
+        unsafe {
+            const KEEP_PLACE: isize = 3;
+            SendMessageW(list, 0x102F, n, if again { KEEP_PLACE } else { 0 });
+            self.select(-1, false);
+            if n > 0 && (!again || at.is_some()) {
+                self.select(at.unwrap_or(0) as isize, true);
+                if !again {
+                    SendMessageW(list, 0x1013, 0, 0);
+                }
+            }
+            ShowWindow(list, if n > 0 { 8 } else { 0 });
+            InvalidateRect(list, null(), 0);
+            InvalidateRect(self.window.get(), null(), 0);
+        }
+        self.fit_column();
+    }
+
+    fn select(&self, row: isize, on: bool) {
+        let mut i: ListItem = unsafe { std::mem::zeroed() };
+        i.state = if on { 3 } else { 0 }; // selected and focused
+        i.state_mask = 3;
+        unsafe { SendMessageW(self.list.get(), 0x102B, row as usize, &i as *const ListItem as isize) };
+    }
+
+    fn selected(&self) -> Vec<Id> {
+        let mut at = -1isize;
+        let mut rows = Vec::new();
+        loop {
+            at = unsafe { SendMessageW(self.list.get(), 0x100C, at as usize, 2) };
+            if at < 0 {
+                break;
+            }
+            rows.push(at as usize);
+        }
+        let all = self.rows.borrow();
+        rows.into_iter().filter_map(|r| all.get(r).copied()).collect()
+    }
+
+    fn path(&self, id: Id) -> Vec<u16> {
+        let mut p = to_utf16(&self.store.borrow().path(id));
+        if p.len() == 2 {
+            p.push(b'\\' as u16); // "C:" alone means something else to Windows
+        }
+        p
+    }
+
+    fn set_sort(&self, s: Sort) {
+        let (old, turned) = self.sort.get();
+        let natural = matches!(s, Sort::Size | Sort::Date);
+        self.sort.set((s, if s == old { !turned } else { natural }));
+        self.search(false);
+    }
+
+    // ---- what comes from the drives ----
+
+    fn take_events(&self) {
+        let events = std::mem::take(&mut *self.events.lock().unwrap());
+        let mut changed = false;
+        let mut renumbered = false;
+        for e in events {
+            match e {
+                Event::Drive(x) => {
+                    self.no_service.set(false);
+                    self.failed.borrow_mut().remove(&x.drive);
+                    // rows point into the old drive
+                    self.rows.borrow_mut().clear();
+                    let mut s = self.store.borrow_mut();
+                    s.put(*x);
+                    s.warm(self.sort.get().0);
+                    renumbered = true;
+                }
+                Event::Changes(d, states) => {
+                    self.store.borrow_mut().apply(&d, &states);
+                    changed = true;
+                }
+                Event::NoService => {
+                    if !self.no_service.replace(true) {
+                        unsafe { InvalidateRect(self.window.get(), null(), 0) };
+                    }
+                }
+                Event::Failed(d, why) => {
+                    self.failed.borrow_mut().insert(d, why);
+                    unsafe { InvalidateRect(self.window.get(), null(), 0) };
+                }
+            }
+        }
+        let visible = unsafe { IsWindowVisible(self.window.get()) != 0 };
+        if changed {
+            let mut s = self.store.borrow_mut();
+            if s.backlog() > 20_000 {
+                s.warm(self.sort.get().0);
+            }
+            renumbered |= s.tidy();
+        }
+        if renumbered && visible {
+            self.search(false);
+        } else if renumbered {
+            self.rows.borrow_mut().clear();
+        } else if changed && visible && !self.refresh.replace(true) {
+            unsafe { SetTimer(self.window.get(), TIMER_REFRESH, 400, null()) };
+        }
+    }
+
+    // ---- showing and hiding ----
+
+    fn show(&self) {
+        let t = Instant::now();
+        let w = self.window.get();
+        unsafe {
+            if IsWindowVisible(w) == 0 {
+                self.place();
+                self.search(false);
+            }
+            SendMessageW(self.edit.get(), 0xB1, 0, -1); // select what was typed, so typing replaces it
+            ShowWindow(w, if IsIconic(w) != 0 { 9 } else { 5 });
+            SetForegroundWindow(w);
+            SetFocus(self.edit.get());
+            UpdateWindow(w);
+            UpdateWindow(self.list.get());
+        }
+        self.took[1].set(t.elapsed().as_micros() as usize);
+    }
+
+    fn hide(&self) {
+        unsafe {
+            self.end_capture();
+            KillTimer(self.window.get(), TIMER_REFRESH);
+            self.refresh.set(false);
+            self.note.borrow_mut().clear();
+            ShowWindow(self.window.get(), 0);
+            // the rows are found again when the window opens
+            *self.rows.borrow_mut() = Vec::new();
+            SendMessageW(self.list.get(), 0x102F, 0, 0);
+        }
+    }
+
+    /// In the middle of the screen where the mouse is, in the size it had.
+    fn place(&self) {
+        let w = self.window.get();
+        unsafe {
+            let (mut p, mut r) = (Point::default(), Rect::default());
+            GetCursorPos(&mut p);
+            let mut m = Monitor { size: std::mem::size_of::<Monitor>() as u32, ..Default::default() };
+            GetMonitorInfoW(MonitorFromPoint(p, 2), &mut m);
+            GetWindowRect(w, &mut r);
+            if r.left >= m.work.left && r.right <= m.work.right && r.top >= m.work.top && r.bottom <= m.work.bottom {
+                return; // stays where it was put
+            }
+            let (ww, wh) = (m.work.right - m.work.left, m.work.bottom - m.work.top);
+            let (rw, rh) = ((r.right - r.left).min(ww), (r.bottom - r.top).min(wh));
+            SetWindowPos(w, null_mut(), m.work.left + (ww - rw) / 2, m.work.top + (wh - rh) / 2, rw, rh, 0x14);
+        }
+    }
+
+    fn say(&self, text: impl Into<String>) {
+        *self.note.borrow_mut() = text.into();
+        unsafe {
+            SetTimer(self.window.get(), TIMER_NOTE, 5000, null());
+            InvalidateRect(self.window.get(), null(), 0);
+        }
+    }
+
+    // ---- shortcut ----
+
+    fn register(&self, s: Shortcut) -> bool {
+        const NO_REPEAT: u32 = 0x4000;
+        unsafe {
+            UnregisterHotKey(self.window.get(), 1);
+            RegisterHotKey(self.window.get(), 1, s.with | NO_REPEAT, s.key) != 0
+        }
+    }
+
+    fn start_capture(&self) {
+        unsafe {
+            UnregisterHotKey(self.window.get(), 1); // so the old keys can be pressed too
+            KillTimer(self.window.get(), TIMER_NOTE);
+            self.capture.set(true);
+            *self.note.borrow_mut() = text::press_new(&self.shortcut.get().to_string());
+            InvalidateRect(self.window.get(), null(), 0);
+            SetFocus(self.edit.get());
+        }
+    }
+
+    fn end_capture(&self) {
+        if self.capture.replace(false) {
+            self.taken.set(!self.register(self.shortcut.get()));
+            self.note.borrow_mut().clear();
+            unsafe { InvalidateRect(self.window.get(), null(), 0) };
+        }
+    }
+
+    fn captured(&self, key: u32) {
+        const ONLY_WITH: [u32; 11] = [0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5];
+        if ONLY_WITH.contains(&key) {
+            return;
+        }
+        let with = [(0x12, 1), (0x11, 2), (0x10, 4), (0x5B, 8), (0x5C, 8)];
+        let with = with.iter().filter(|w| down(w.0)).fold(0, |a, w| a | w.1);
+        if key == 0x1B && with == 0 {
+            self.end_capture();
+            return;
+        }
+        let Some(s) = Shortcut::new(with, key) else {
+            *self.note.borrow_mut() = text::not_usable();
+            unsafe { InvalidateRect(self.window.get(), null(), 0) };
+            return;
+        };
+        if !self.register(s) {
+            unsafe { UnregisterHotKey(self.window.get(), 1) };
+            *self.note.borrow_mut() = text::taken(&s.to_string());
+            unsafe { InvalidateRect(self.window.get(), null(), 0) };
+            return;
+        }
+        self.capture.set(false);
+        self.taken.set(false);
+        self.shortcut.set(s);
+        match settings::save_shortcut(s) {
+            Ok(()) => self.say(text::new_shortcut(&s.to_string())),
+            Err(_) => self.say(text::NOT_SAVED),
+        }
+    }
+
+    // ---- what can be done with a file ----
+
+    fn open(&self) {
+        let Some(&id) = self.selected().first() else { return };
+        let mut p = self.path(id);
+        p.push(0);
+        let end = p.iter().rposition(|&c| c == b'\\' as u16).unwrap_or(0);
+        let mut dir = p[..end].to_vec();
+        dir.push(b'\\' as u16);
+        dir.push(0);
+        let r = unsafe { ShellExecuteW(self.window.get(), null(), p.as_ptr(), null(), dir.as_ptr(), 1) };
+        match r {
+            2 | 3 => self.say(text::GONE),
+            5 | 1223 => {} // the user said no to the question of Windows
+            0..=32 => self.say(text::NOT_OPENED),
+            _ => {}
+        }
+    }
+
+    fn show_in_folder(&self) {
+        let Some(&id) = self.selected().first() else { return };
+        let mut args = utf16("/select,\"");
+        args.extend(self.path(id));
+        args.extend([b'"' as u16, 0]);
+        let windows = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+        let explorer = wide(&format!("{windows}\\explorer.exe"));
+        unsafe { ShellExecuteW(self.window.get(), null(), explorer.as_ptr(), args.as_ptr(), null(), 1) };
+    }
+
+    /// Puts the paths on the clipboard as text, and with `files` also so that they can be pasted in a folder.
+    fn copy(&self, files: bool) {
+        let paths: Vec<Vec<u16>> = self.selected().into_iter().map(|id| self.path(id)).collect();
+        if paths.is_empty() {
+            return;
+        }
+        let bytes = |u: &[u16]| u.iter().flat_map(|u| u.to_le_bytes()).collect::<Vec<u8>>();
+        let mut text = paths.join(&[13, 10][..]);
+        text.push(0);
+        unsafe {
+            if OpenClipboard(self.window.get()) == 0 {
+                return;
+            }
+            EmptyClipboard();
+            let put = |format: u32, b: &[u8]| {
+                let h = GlobalAlloc(2, b.len());
+                let p = GlobalLock(h);
+                if !p.is_null() {
+                    std::ptr::copy_nonoverlapping(b.as_ptr(), p, b.len());
+                    GlobalUnlock(h);
+                    SetClipboardData(format, h);
+                }
+            };
+            put(13, &bytes(&text));
+            if files {
+                // where the list begins, no point, UTF-16
+                let mut drop: Vec<u8> = [20u32, 0, 0, 0, 1].iter().flat_map(|n| n.to_le_bytes()).collect();
+                for p in &paths {
+                    drop.extend(bytes(p));
+                    drop.extend([0, 0]);
+                }
+                drop.extend([0, 0]);
+                put(15, &drop);
+            }
+            CloseClipboard();
+        }
+        self.say(if files { text::COPIED_FILES } else { text::COPIED });
+    }
+
+    fn install_service(&self) {
+        let (Ok(exe), Ok(sid)) = (std::env::current_exe(), service::own_sid()) else { return };
+        let (exe, args) = (wide(&exe.to_string_lossy()), wide(&format!("install {sid}")));
+        let r = unsafe { ShellExecuteW(self.window.get(), wide("runas").as_ptr(), exe.as_ptr(), args.as_ptr(), null(), 1) };
+        if r <= 32 && r != 5 {
+            self.say(text::NOT_INSTALLED);
+        }
+    }
+
+    // ---- menus ----
+
+    /// Entries are (text, chosen); an empty text is a line.
+    fn menu(&self, entries: &[(&str, bool)], x: i32, y: i32) -> usize {
+        unsafe {
+            let m = CreatePopupMenu();
+            for (i, (t, on)) in entries.iter().enumerate() {
+                let flags = if t.is_empty() { 0x800 } else if *on { 8 } else { 0 };
+                let t = if *on { format!("{t}  •") } else { t.to_string() };
+                AppendMenuW(m, flags, i + 1, wide(&t).as_ptr());
+            }
+            let info = MenuInfo {
+                size: std::mem::size_of::<MenuInfo>() as u32,
+                mask: 0x12,        // background and style
+                style: 0x8000_0000, // no strip for check marks
+                max: 0,
+                brush: self.brushes[0],
+                help: 0,
+                data: 0,
+            };
+            SetMenuInfo(m, &info);
+            const RETURN_IT: u32 = 0x100;
+            let n = TrackPopupMenu(m, RETURN_IT | 2, x, y, 0, self.window.get(), null());
+            DestroyMenu(m);
+            n as usize
+        }
+    }
+
+    fn main_menu(&self, x: i32, y: i32) {
+        let sort = self.sort.get().0;
+        let on = |s: Sort| sort == s;
+        let s = text::SORT;
+        let n = self.menu(
+            &[
+                (s[0], on(Sort::Name)),
+                (s[1], on(Sort::Path)),
+                (s[2], on(Sort::Size)),
+                (s[3], on(Sort::Date)),
+                ("", false),
+                (text::CHANGE_SHORTCUT, false),
+                (text::SETTINGS, false),
+                (text::QUIT, false),
+            ],
+            x,
+            y,
+        );
+        match n {
+            1..=4 => self.set_sort([Sort::Name, Sort::Path, Sort::Size, Sort::Date][n - 1]),
+            6 => self.start_capture(),
+            7 => {
+                if settings::create(self.shortcut.get()).is_err() {
+                    return self.say(text::NOT_SAVED);
+                }
+                let f = wide(&settings::file().to_string_lossy());
+                unsafe { ShellExecuteW(self.window.get(), null(), f.as_ptr(), null(), null(), 1) };
+            }
+            8 => unsafe { PostQuitMessage(0) },
+            _ => {}
+        }
+    }
+
+    fn row_menu(&self) {
+        if self.selected().is_empty() {
+            return;
+        }
+        let mut p = Point::default();
+        unsafe { GetCursorPos(&mut p) };
+        match self.menu(&[(text::OPEN, false), (text::SHOW, false), (text::COPY_PATH, false), (text::COPY, false)], p.x, p.y) {
+            1 => self.open(),
+            2 => self.show_in_folder(),
+            3 => self.copy(false),
+            4 => self.copy(true),
+            _ => {}
+        }
+    }
+
+    // ---- painting ----
+
+    fn fill(&self, dc: H, left: i32, top: i32, right: i32, bottom: i32, brush: usize) {
+        unsafe { FillRect(dc, &Rect { left, top, right, bottom }, self.brushes[brush]) };
+    }
+
+    fn paint(&self, dc: H, r: Rect) {
+        let Some(f) = self.fonts.get() else { return };
+        let dp = |n| self.dp(n);
+        let pen = Pen { dc };
+        unsafe { SetBkMode(dc, 1) };
+        self.fill(dc, 0, 0, r.right, r.bottom, 0);
+        unsafe { DrawIconEx(dc, dp(SIDE), (dp(TOP) - dp(24)) / 2, self.logo.get(), dp(24), dp(24), 0, null_mut(), 3) };
+        // three square dots for the menu
+        let dot = dp(3);
+        for i in -1..=1 {
+            let x = r.right - dp(MENU) / 2 - dot / 2 + i * dp(7);
+            let y = (dp(TOP) - dot) / 2;
+            self.fill(dc, x, y, x + dot, y + dot, 1);
+        }
+        self.fill(dc, 0, dp(TOP), r.right, dp(TOP) + 1, 3);
+
+        let head = dp(TOP) + 1;
+        let (sort, turned) = self.sort.get();
+        for (i, (left, right)) in self.columns(self.list_width()).into_iter().enumerate() {
+            let on = sort == [Sort::Name, Sort::Path, Sort::Size, Sort::Date][i];
+            let color = if on { FORE } else { QUIET };
+            let title = text::COLUMNS[i];
+            let title = if on { format!("{title} {}", if turned { '↓' } else { '↑' }) } else { title.to_string() };
+            let (mut x, space) = (left + dp(EDGE), dp(1));
+            if i == 2 {
+                unsafe {
+                    SelectObject(dc, f.label);
+                    SetTextCharacterExtra(dc, space);
+                    x = right + dp(EDGE) - pen.width(&utf16(&title.to_uppercase()));
+                    SetTextCharacterExtra(dc, 0);
+                }
+            }
+            let w = pen.label(&title, f.label, color, space, x, head, head + dp(HEAD));
+            if on {
+                self.fill(dc, x, head + dp(HEAD) - dp(2), x + w, head + dp(HEAD), 1);
+            }
+        }
+        self.fill(dc, 0, head + dp(HEAD), r.right, head + dp(HEAD) + 1, 3);
+
+        self.install.set(Rect::default());
+        let rows = self.rows.borrow().len();
+        if rows == 0 {
+            self.paint_empty(&pen, &f, r);
+        }
+
+        let top = r.bottom - dp(STATUS);
+        self.fill(dc, 0, top - 1, r.right, top, 3);
+        let mut x = dp(SIDE);
+        if !self.query.borrow().is_empty() {
+            let s = text::results(rows, unsafe { SendMessageW(self.list.get(), 0x1032, 0, 0) } as usize);
+            let s = utf16(&s);
+            unsafe { SelectObject(dc, f.note) };
+            let w = pen.width(&s);
+            pen.runs(&[(s, f.note, QUIET)], x, w, top, r.bottom);
+            x += w + dp(SIDE);
+        }
+        let note = self.note.borrow();
+        let failed = self.failed.borrow();
+        let (s, color) = if !note.is_empty() {
+            (note.clone(), FORE)
+        } else if self.taken.get() {
+            (text::taken(&self.shortcut.get().to_string()), FORE)
+        } else if let Some((d, why)) = failed.iter().next() {
+            (text::drive_failed(d, why), FORE)
+        } else {
+            return;
+        };
+        pen.right(&s, f.note, color, Rect { left: x, top, right: r.right - dp(SIDE), bottom: r.bottom });
+    }
+
+    fn paint_empty(&self, pen: &Pen, f: &Fonts, r: Rect) {
+        let dp = |n| self.dp(n);
+        let middle = (dp(TOP + HEAD) + r.bottom - dp(STATUS)) / 2;
+        let center = |s: &str, font: H, color: u32, y: i32| {
+            let s = utf16(s);
+            unsafe { SelectObject(pen.dc, font) };
+            let w = pen.width(&s);
+            pen.runs(&[(s, font, color)], (r.right - w) / 2, w, y, y + dp(24));
+        };
+        let reading = self.store.borrow().is_empty();
+        if reading && self.no_service.get() {
+            center(text::NO_SERVICE[0], f.name, FORE, middle - dp(60));
+            center(text::NO_SERVICE[1], f.note, QUIET, middle - dp(36));
+            let (w, h) = (dp(128), dp(48));
+            let b = Rect { left: (r.right - w) / 2, top: middle, right: (r.right + w) / 2, bottom: middle + h };
+            self.fill(pen.dc, b.left, b.top, b.right, b.bottom, 1);
+            self.fill(pen.dc, b.left + 1, b.top + 1, b.right - 1, b.bottom - 1, 0);
+            self.install.set(b);
+            let s = utf16(&text::INSTALL.to_uppercase());
+            unsafe {
+                SelectObject(pen.dc, f.button);
+                SetTextCharacterExtra(pen.dc, dp(1));
+            }
+            let sw = pen.width(&s);
+            unsafe { SetTextCharacterExtra(pen.dc, 0) };
+            pen.label(text::INSTALL, f.button, FORE, dp(1), (r.right - sw) / 2, b.top, b.bottom);
+            return;
+        }
+        let s = if reading {
+            text::READING
+        } else if self.query.borrow().is_empty() {
+            text::TYPE_SOMETHING
+        } else {
+            text::NOTHING
+        };
+        let s16 = utf16(&s.to_uppercase());
+        unsafe {
+            SelectObject(pen.dc, f.button);
+            SetTextCharacterExtra(pen.dc, dp(1));
+        }
+        let w = pen.width(&s16);
+        unsafe { SetTextCharacterExtra(pen.dc, 0) };
+        pen.label(s, f.button, QUIET, dp(1), (r.right - w) / 2, middle - dp(12), middle + dp(12));
+    }
+
+    fn paint_row(&self, d: &DrawItem) {
+        let (Some(f), Some(&id)) = (self.fonts.get(), self.rows.borrow().get(d.item as usize)) else { return };
+        let on = unsafe { SendMessageW(self.list.get(), 0x102C, d.item as usize, 2) } != 0;
+        let r = d.rect;
+        let dc = d.dc;
+        let line = r.bottom - 1;
+        self.fill(dc, r.left, r.top, r.right, line, if on { 4 } else { 0 });
+        self.fill(dc, r.left, line, r.right, r.bottom, 3);
+        if on {
+            self.fill(dc, r.left, r.top, r.left + self.dp(2), line, 1);
+        }
+        unsafe { SetBkMode(dc, 1) };
+
+        let store = self.store.borrow();
+        let x = &store.drives[id.drive()];
+        let i = id.slot();
+        let dir = x.is_dir(i);
+        let name = String::from_utf8_lossy(x.names.get(i)).into_owned();
+        let folder = String::from_utf8_lossy(&x.folder(i)).into_owned();
+        let (size, date) = (x.size(i), x.mtime[i]);
+        drop(store);
+
+        let image = self.icon(&name, dir);
+        let images = self.images.get();
+        unsafe {
+            let (mut w, mut h) = (0, 0);
+            ImageList_GetIconSize(images, &mut w, &mut h);
+            let left = r.left + self.dp(SIDE - EDGE) + (self.dp(24) - w) / 2;
+            ImageList_Draw(images, image, dc, left, r.top + (line - r.top - h) / 2, 1);
+        }
+        let pen = Pen { dc };
+        let c = self.columns(self.list_width());
+        let at = |k: usize| Rect { left: r.left + c[k].0, top: r.top, right: r.left + c[k].1, bottom: line };
+        let q = self.query.borrow();
+        let n = split(&name, &q, [f.name, f.name_bold], [FORE, FORE]);
+        pen.runs(&n, at(0).left, at(0).right - at(0).left, r.top, line);
+        let p = split(&folder, &q, [f.note, f.note_bold], [QUIET, FORE]);
+        pen.runs(&p, at(1).left, at(1).right - at(1).left, r.top, line);
+        if !dir {
+            pen.right(&text::size(size), f.note, QUIET, at(2));
+        }
+        pen.plain(&text::date(date, text::now()), f.note, QUIET, at(3));
+    }
+
+    /// The picture Windows has for this kind of file, by its ending only: the file itself is not touched.
+    fn icon(&self, name: &str, dir: bool) -> i32 {
+        let ending = match name.rfind('.') {
+            _ if dir => "\\".to_string(),
+            Some(i) => name[i..].to_lowercase(),
+            None => String::new(),
+        };
+        if let Some(&i) = self.icons.borrow().get(&ending) {
+            return i;
+        }
+        const BY_NAME_SMALL: u32 = 0x10 | 0x4000 | 1;
+        let mut info: FileInfo = unsafe { std::mem::zeroed() };
+        let (path, kind) = if dir { (wide("folder"), 0x10) } else { (wide(&format!("file{ending}")), 0x80) };
+        let size = std::mem::size_of::<FileInfo>() as u32;
+        let images = unsafe { SHGetFileInfoW(path.as_ptr(), kind, &mut info, size, BY_NAME_SMALL) };
+        if !images.is_null() {
+            self.images.set(images);
+        }
+        let mut icons = self.icons.borrow_mut();
+        if icons.len() > 2000 {
+            icons.clear();
+        }
+        icons.insert(ending, info.index);
+        info.index
+    }
+
+    // ---- keys ----
+
+    /// Keys that work in the field and in the list. True when the key is used up.
+    fn key(&self, key: u32, in_list: bool) -> bool {
+        let (ctrl, shift) = (down(0x11), down(0x10));
+        let list = self.list.get();
+        match key {
+            0x1B => self.hide(),
+            0x0D if ctrl => self.show_in_folder(),
+            0x0D => self.open(),
+            0x43 if ctrl && shift => self.copy(false),
+            0x43 if ctrl && in_list => self.copy(true),
+            0x41 if ctrl && in_list => self.select(-1, true),
+            0x09 => unsafe {
+                SetFocus(if in_list { self.edit.get() } else { list });
+            },
+            // up, down, page up, page down, and with Ctrl home and end move in the list
+            0x26 | 0x28 | 0x21 | 0x22 if !in_list && !shift => unsafe {
+                SendMessageW(list, 0x100, key as usize, 0);
+            },
+            0x24 | 0x23 if !in_list && ctrl => unsafe {
+                let last = self.rows.borrow().len() as isize - 1;
+                let row = if key == 0x24 { 0 } else { last };
+                if row >= 0 {
+                    self.select(-1, false);
+                    self.select(row, true);
+                    SendMessageW(list, 0x1013, row as usize, 0);
+                }
+            },
+            0x08 if !in_list && ctrl => self.delete_word(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn delete_word(&self) {
+        unsafe {
+            let (mut from, mut to) = (0u32, 0u32);
+            let e = self.edit.get();
+            SendMessageW(e, 0xB0, &mut from as *mut u32 as usize, &mut to as *mut u32 as isize);
+            if from == to {
+                let t = utf16(&self.typed());
+                let before = &t[..(to as usize).min(t.len())];
+                let end = before.iter().rposition(|&c| c != 32).map_or(0, |i| i + 1);
+                from = before[..end].iter().rposition(|&c| c == 32).map_or(0, |i| i + 1) as u32;
+                SendMessageW(e, 0xB1, from as usize, to as isize);
+            }
+            SendMessageW(e, 0xC2, 1, wide("").as_ptr() as isize);
+        }
+    }
+
+    /// For both the field and the list. None: Windows does the rest.
+    fn child_message(&self, m: u32, w: usize, l: isize, in_list: bool) -> Option<isize> {
+        match m {
+            // key down, also with Alt
+            0x100 | 0x104 if self.capture.get() => {
+                self.captured(w as u32);
+                self.swallow.set(true);
+                Some(0)
+            }
+            0x100 => {
+                let used = self.key(w as u32, in_list);
+                self.swallow.set(used);
+                used.then_some(0)
+            }
+            0x102 | 0x106 if self.swallow.get() || self.capture.get() => Some(0),
+            // typing while the list has the focus goes on in the field
+            0x102 if in_list => unsafe {
+                if w >= 32 || w == 8 {
+                    SetFocus(self.edit.get());
+                    SendMessageW(self.edit.get(), 0xB1, usize::MAX >> 1, -1);
+                    SendMessageW(self.edit.get(), m, w, l);
+                }
+                Some(0)
+            },
+            _ => None,
+        }
+    }
+
+    // ---- the window ----
+
+    fn create(&self, w: H) {
+        self.window.set(w);
+        unsafe {
+            self.dpi.set(GetDpiForWindow(w) as i32);
+            let on = 1i32;
+            let set = |a: u32, v: u32| DwmSetWindowAttribute(w, a, (&v as *const u32).cast(), 4);
+            set(20, on as u32); // dark frame
+            set(33, 1); // square corners
+            set(34, LINE); // border
+            AllowDarkModeForWindow(w, 1);
+
+            let instance = GetModuleHandleW(null());
+            const CHILD_VISIBLE: u32 = 0x5000_0000;
+            const SCROLLS_SIDEWAYS: u32 = 0x80;
+            let edit = CreateWindowExW(
+                0, wide("EDIT").as_ptr(), null(), CHILD_VISIBLE | SCROLLS_SIDEWAYS, 0, 0, 0, 0, w, 1 as H, instance, null(),
+            );
+            self.edit.set(edit);
+            SendMessageW(edit, 0x1501, 1, wide(text::SEARCH).as_ptr() as isize);
+            SendMessageW(edit, 0xC5, 1000, 0); // at most this many letters
+            let p = SetWindowLongPtrW(edit, -4, edit_proc as *const () as isize);
+            self.edit_proc.set(Some(std::mem::transmute::<isize, Proc>(p)));
+
+            // report, virtual, no header, drawn by us, selection always shown
+            const LIST: u32 = 0x4000_0000 | 1 | 0x1000 | 0x4000 | 0x400 | 8;
+            self.make_fonts();
+            let list =
+                CreateWindowExW(0, wide("SysListView32").as_ptr(), null(), LIST, 0, 0, 0, 0, w, 2 as H, instance, null());
+            self.list.set(list);
+            AllowDarkModeForWindow(list, 1);
+            SetWindowTheme(list, wide("DarkMode_Explorer").as_ptr(), null());
+            SendMessageW(list, 0x1036, 0x1_0020, 0x1_0020); // whole rows, drawn without flicker
+            SendMessageW(list, 0x1001, 0, BACK as isize);
+            SendMessageW(list, 0x1026, 0, BACK as isize);
+            let c = Column { mask: 2, width: 100, ..Default::default() };
+            SendMessageW(list, 0x1061, 0, &c as *const Column as isize);
+            let p = SetWindowLongPtrW(list, -4, list_proc as *const () as isize);
+            self.list_proc.set(Some(std::mem::transmute::<isize, Proc>(p)));
+        }
+        let s = settings::load();
+        self.shortcut.set(s.shortcut);
+        self.taken.set(!self.register(s.shortcut));
+        for d in sys::ntfs_drives() {
+            let (events, to) = (self.events.clone(), w as usize);
+            client::watch(d, s.exclude.clone(), move |e| {
+                let first = {
+                    let mut q = events.lock().unwrap();
+                    q.push(e);
+                    q.len() == 1
+                };
+                if first {
+                    unsafe { PostMessageW(to as H, WM_EVENTS, 0, 0) };
+                }
+            });
+        }
+    }
+
+    fn hit(&self, l: isize) -> isize {
+        let mut p = Point { x: l as i16 as i32, y: (l >> 16) as i16 as i32 };
+        unsafe { ScreenToClient(self.window.get(), &mut p) };
+        let r = self.client();
+        let e = self.dp(EDGE);
+        let side = if p.x < e { 1 } else if p.x >= r.right - e { 2 } else { 0 };
+        match side {
+            _ if p.y < e => 12 + side,             // top, and its corners
+            _ if p.y >= r.bottom - e => 15 + side, // bottom
+            1 | 2 => 9 + side,                     // left, right
+            _ if p.y < self.dp(TOP) && p.x < r.right - self.dp(MENU) => 2, // empty space moves the window
+            _ => 1,
+        }
+    }
+
+    fn click(&self, x: i32, y: i32) {
+        let r = self.client();
+        if y < self.dp(TOP) {
+            if x >= r.right - self.dp(MENU) {
+                let mut w = Rect::default();
+                unsafe { GetWindowRect(self.window.get(), &mut w) };
+                // its right side under the dots
+                self.main_menu(w.right - self.dp(MENU), w.top + self.dp(TOP));
+            }
+        } else if y < self.dp(TOP + HEAD) {
+            let x = x - self.dp(EDGE);
+            let hit = self.columns(self.list_width()).iter().position(|c| x >= c.0 && x < c.1);
+            if let Some(i) = hit {
+                self.set_sort([Sort::Name, Sort::Path, Sort::Size, Sort::Date][i]);
+            }
+        } else if inside(&self.install.get(), x, y) {
+            self.install_service();
+        }
+        unsafe { SetFocus(self.edit.get()) };
+    }
+
+    fn notify(&self, l: isize) {
+        // SAFETY: Windows gives a pointer to the structure that belongs to the code
+        unsafe {
+            let n = &*(l as *const Notify);
+            if n.hwnd != self.list.get() {
+                return;
+            }
+            match n.code {
+                // the list asks for its text, for example for a screen reader
+                -177 => {
+                    let d = &mut *(l as *mut NotifyText);
+                    if d.item.mask & 1 != 0 && d.item.text_max > 0 {
+                        let Some(&id) = self.rows.borrow().get(d.item.item as usize) else { return };
+                        let s = self.store.borrow();
+                        let x = &s.drives[id.drive()];
+                        let i = id.slot();
+                        let mut t = to_utf16(x.names.get(i));
+                        t.extend(utf16(", "));
+                        t.extend(to_utf16(&x.folder(i)));
+                        if !x.is_dir(i) {
+                            t.extend(utf16(&format!(", {}", text::size(x.size(i)))));
+                        }
+                        t.extend(utf16(&format!(", {}", text::date(x.mtime[i], text::now()))));
+                        t.truncate(d.item.text_max as usize - 1);
+                        t.push(0);
+                        std::ptr::copy_nonoverlapping(t.as_ptr(), d.item.text, t.len());
+                    }
+                }
+                // double click: on the path it opens the folder
+                -3 => {
+                    let a = &*(l as *const NotifyItem);
+                    if a.item >= 0 {
+                        let path = self.columns(self.list_width())[1];
+                        if a.at.x >= path.0 && a.at.x < path.1 {
+                            self.show_in_folder();
+                        } else {
+                            self.open();
+                        }
+                    }
+                }
+                -5 => self.row_menu(),
+                // selection
+                -101 | -115 => {
+                    let r = self.client();
+                    let status = Rect { top: r.bottom - self.dp(STATUS), ..r };
+                    InvalidateRect(self.window.get(), &status, 0);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn message(&self, h: H, m: u32, w: usize, l: isize) -> Option<isize> {
+        unsafe {
+            match m {
+                0x01 => self.create(h),
+                0x05 => self.layout(),
+                0x0F => {
+                    let mut p: Paint = std::mem::zeroed();
+                    let dc = BeginPaint(h, &mut p);
+                    let r = self.client();
+                    let mem = CreateCompatibleDC(dc);
+                    let bitmap = CreateCompatibleBitmap(dc, r.right, r.bottom);
+                    let old = SelectObject(mem, bitmap);
+                    self.paint(mem, r);
+                    BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, 0x00CC_0020);
+                    SelectObject(mem, old);
+                    DeleteObject(bitmap);
+                    DeleteDC(mem);
+                    EndPaint(h, &p);
+                }
+                0x14 => return Some(1),
+                0x10 => self.hide(),
+                // becomes active
+                0x06 if w & 0xFFFF != 0 && !self.edit.get().is_null() => {
+                    if GetFocus() != self.list.get() {
+                        SetFocus(self.edit.get());
+                    }
+                }
+                0x24 => {
+                    let i = &mut *(l as *mut MinMax);
+                    i.min_track = Point { x: self.dp(640), y: self.dp(320) };
+                }
+                0x2B => self.paint_row(&*(l as *const DrawItem)),
+                0x2C => (*(l as *mut MeasureItem)).height = self.dp(ROW) as u32,
+                0x4E => self.notify(l),
+                // no frame of Windows: the whole window is ours
+                0x83 if w != 0 => {}
+                0x84 => return Some(self.hit(l)),
+                // the frame would be drawn light for a moment when the window loses the focus
+                0x86 => return Some(DefWindowProcW(h, m, w, -1)),
+                0x111 if l as H == self.edit.get() && w >> 16 == 0x300 => self.search(false),
+                0x113 if w == TIMER_REFRESH => {
+                    KillTimer(h, TIMER_REFRESH);
+                    self.refresh.set(false);
+                    self.search(true);
+                }
+                0x113 if w == TIMER_NOTE => {
+                    KillTimer(h, TIMER_NOTE);
+                    if !self.capture.get() {
+                        self.note.borrow_mut().clear();
+                        InvalidateRect(h, null(), 0);
+                    }
+                }
+                0x133 => {
+                    SetTextColor(w as H, FORE);
+                    SetBkColor(w as H, BACK);
+                    return Some(self.brushes[0] as isize);
+                }
+                0x201 => self.click(l as i16 as i32, (l >> 16) as i16 as i32),
+                0x2E0 => {
+                    self.dpi.set((w & 0xFFFF) as i32);
+                    self.make_fonts();
+                    let r = &*(l as *const Rect);
+                    SetWindowPos(h, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, 0x14);
+                    self.layout();
+                }
+                0x312 => {
+                    if IsWindowVisible(h) != 0 && GetForegroundWindow() == h {
+                        self.hide();
+                    } else {
+                        self.show();
+                    }
+                }
+                WM_EVENTS => self.take_events(),
+                WM_SHOW => self.show(),
+                WM_TOOK => return Some(self.took[w.min(1)].get() as isize),
+                0x02 => PostQuitMessage(0),
+                _ => return None,
+            }
+        }
+        Some(0)
+    }
+}
+
+unsafe extern "system" fn window_proc(h: H, m: u32, w: usize, l: isize) -> isize {
+    // `try_with`: messages still come while the thread ends
+    match APP.try_with(|a| a.message(h, m, w, l)) {
+        Ok(Some(r)) => r,
+        _ => DefWindowProcW(h, m, w, l),
+    }
+}
+
+unsafe extern "system" fn edit_proc(h: H, m: u32, w: usize, l: isize) -> isize {
+    let (r, old) = APP.with(|a| (a.child_message(m, w, l, false), a.edit_proc.get().unwrap()));
+    r.unwrap_or_else(|| CallWindowProcW(old, h, m, w, l))
+}
+
+unsafe extern "system" fn list_proc(h: H, m: u32, w: usize, l: isize) -> isize {
+    // the field hands on up and down by sending them here: those go straight to the list
+    let (r, old) = APP.with(|a| {
+        let ours = GetFocus() == h;
+        (if ours { a.child_message(m, w, l, true) } else { None }, a.list_proc.get().unwrap())
+    });
+    r.unwrap_or_else(|| CallWindowProcW(old, h, m, w, l))
+}
+
+pub fn run(hidden: bool) {
+    unsafe {
+        let class = wide(CLASS);
+        let there = FindWindowW(class.as_ptr(), null());
+        if !there.is_null() {
+            AllowSetForegroundWindow(u32::MAX);
+            PostMessageW(there, WM_SHOW, 0, 0);
+            return;
+        }
+        CoInitializeEx(null(), 2);
+        SetPreferredAppMode(2);
+        InitCommonControlsEx(&[8, 1]);
+        for font in [
+            &include_bytes!("../../assets/montserrat_regular.ttf")[..],
+            include_bytes!("../../assets/montserrat_medium.ttf"),
+            include_bytes!("../../assets/montserrat_semibold.ttf"),
+        ] {
+            let mut n = 0;
+            AddFontMemResourceEx(font.as_ptr(), font.len() as u32, null(), &mut n);
+        }
+        let instance = GetModuleHandleW(null());
+        let icon = |size| LoadImageW(instance, 1 as *const u16, 1, size, size, 0);
+        let c = WndClass {
+            size: std::mem::size_of::<WndClass>() as u32,
+            style: 0x2_0000, // shadow
+            proc: window_proc,
+            extra: [0; 2],
+            instance,
+            icon: icon(48),
+            cursor: LoadCursorW(null_mut(), 32512 as *const u16),
+            brush: null_mut(),
+            menu: null(),
+            name: class.as_ptr(),
+            small: icon(24),
+        };
+        RegisterClassExW(&c);
+        // no title bar, can be resized, in the task bar while it is open
+        const STYLE: u32 = 0x8000_0000 | 0x0004_0000 | 0x0008_0000 | 0x0002_0000 | 0x0200_0000;
+        const IN_TASK_BAR: u32 = 0x0004_0000;
+        let w = CreateWindowExW(
+            IN_TASK_BAR, class.as_ptr(), wide("FindR").as_ptr(), STYLE, -32000, -32000, 100, 100, null_mut(), null_mut(),
+            instance, null(),
+        );
+        APP.with(|a| {
+            SetWindowPos(w, null_mut(), 0, 0, a.dp(960), a.dp(620), 0x16);
+            if !hidden {
+                a.show();
+            }
+        });
+        let mut m: Msg = std::mem::zeroed();
+        while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+    std::process::exit(0);
+}
