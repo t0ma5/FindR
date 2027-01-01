@@ -74,8 +74,16 @@ fn file() -> PathBuf {
 
 /// Empty when there is none, or when it can't be read, for example on another PC.
 pub fn load() -> Vec<String> {
-    let text = std::fs::read(file()).and_then(|d| crypt(&d, false)).unwrap_or_default();
-    String::from_utf8_lossy(&text).lines().filter(|l| !l.is_empty()).take(MOST).map(String::from).collect()
+    read().unwrap_or_default()
+}
+
+/// Empty when there is none. An error when it is there and can't be read.
+pub fn read() -> io::Result<Vec<String>> {
+    let text = match std::fs::read(file()) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        r => crypt(&r?, false)?,
+    };
+    Ok(String::from_utf8_lossy(&text).lines().filter(|l| !l.is_empty()).take(MOST).map(String::from).collect())
 }
 
 /// An empty list takes the file away.
@@ -87,8 +95,7 @@ pub fn save(list: &[String]) -> io::Result<()> {
             _ => Ok(()),
         };
     }
-    std::fs::create_dir_all(to.parent().unwrap())?;
-    std::fs::write(to, crypt(list.join("\n").as_bytes(), true)?)
+    settings::write_whole(&to, &crypt(list.join("\n").as_bytes(), true)?)
 }
 
 /// Puts a path in front, also one that was in the list already.

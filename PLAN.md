@@ -127,7 +127,7 @@ as service (LocalSystem)            as app (normal user)
 - **Added folders.** The service has no part in them. The app walks them with the rights of the user and lets Windows tell
   what changes. Then it lists the changed folders again. If Windows reports too much at once, it walks everything again.
 - **File lists.** The app reads them and looks every 5 seconds if the file has changed.
-- **Limit.** 16 places: drives, added folders and file lists together. A file list counts once for each drive in it.
+- **Limit.** 15 places: drives, added folders and file lists together. A file list counts once for each drive in it.
 - **Index.** Flat arrays: name offset, parent, size, date, flags. Names in one UTF-8 block that also keeps invalid UTF-16
   names. Parents are file record numbers, so renaming or moving a folder changes one entry. Sort orders are made when first used.
 - **Search.** NEON scan over the name block, split over the cores. Upper and lower case
@@ -159,7 +159,7 @@ read, and a journal that has wrapped after a long time off (then read the volume
 | Nightly re-read of added folders | Off. When on, at 3:00. For drives that don't tell when files change |
 
 The settings are one small text file, `%APPDATA%\FindR\settings.txt`, with the keys `shortcut`, `exclude`, `folder`, `list`
-and `daily`. It is the only file the app writes by itself. The Settings page changes only the lines of a setting that is
+and `daily`. Beside it the app writes one more file by itself: `opened.dat`, the files that were opened. The Settings page changes only the lines of a setting that is
 different and keeps comments. Changes made by hand count when the Settings page is opened.
 
 **Encrypted vault drives:** a stored index would leave the names of files in the vault readable outside it. FindR keeps

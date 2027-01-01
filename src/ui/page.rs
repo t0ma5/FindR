@@ -131,6 +131,9 @@ impl App {
         }
         if removed {
             self.rows.borrow_mut().clear();
+            // the drives behind it have new numbers
+            self.forget_archives();
+            self.place_opened();
             self.search(false);
         }
     }
@@ -163,12 +166,24 @@ impl App {
         }
     }
 
+    /// Undo would bring back all the settings as they were before a line was removed. When they change in another
+    /// way after that, it would take that change back too, so it is over then.
+    fn end_settings_undo(&self) {
+        let mut undo = self.undo.borrow_mut();
+        if matches!(*undo, Some(Undo::Settings(_))) {
+            *undo = None;
+            self.note.borrow_mut().clear();
+            unsafe { InvalidateRect(self.window.get(), null(), 0) };
+        }
+    }
+
     /// Saves new settings and puts them to use at once.
     fn change(&self, new: Settings) -> bool {
         if settings::save(&new).is_err() {
             self.say(text::NOT_SAVED);
             return false;
         }
+        self.end_settings_undo();
         let old = self.settings.replace(new.clone());
         let left_out = old.exclude != new.exclude;
         self.sync(left_out, left_out || old.daily != new.daily);
@@ -183,6 +198,7 @@ impl App {
         if new == old {
             return false;
         }
+        self.end_settings_undo();
         if new.shortcut != old.shortcut {
             self.shortcut.set(new.shortcut);
             self.taken.set(!self.register(new.shortcut));

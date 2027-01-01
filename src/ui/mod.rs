@@ -87,6 +87,8 @@ struct App {
     list_proc: Cell<Option<Proc>>,
     dpi: Cell<i32>,
     fonts: Cell<Option<Fonts>>,
+    /// The height of a text field with these fonts. 0: not measured yet.
+    field_high: Cell<i32>,
     logo: Cell<H>,
     brushes: [H; 5],
     store: RefCell<Store>,
@@ -153,6 +155,7 @@ thread_local! {
         list_proc: Cell::new(None),
         dpi: Cell::new(96),
         fonts: Cell::new(None),
+        field_high: Cell::new(0),
         logo: Cell::new(null_mut()),
         brushes: [BACK, FORE, QUIET, LINE, SECOND].map(|c| unsafe { CreateSolidBrush(c) }),
         store: RefCell::new(Store::new()),
@@ -257,6 +260,15 @@ struct About {
 
 fn down(key: i32) -> bool {
     unsafe { GetKeyState(key) < 0 }
+}
+
+/// For the message that sets the cursor in a field: behind the last letter. Windows takes 32 bits of it, and all of
+/// them set would mean "nothing chosen, and the cursor stays".
+const END: usize = i32::MAX as usize;
+
+/// Ctrl for a shortcut. Not AltGr: for Windows that is Ctrl and Alt together, and it types letters like @ or {.
+fn ctrl_down() -> bool {
+    down(0x11) && !down(0x12)
 }
 
 /// Draws one line of text, cut off with "…" where it doesn't fit.
@@ -384,6 +396,7 @@ impl App {
             button: font(12, 500),
             title: font(14, 600),
         };
+        self.field_high.set(0);
         if let Some(f) = self.fonts.replace(Some(new)) {
             for h in [f.search, f.name, f.name_bold, f.note, f.note_bold, f.label, f.button, f.title] {
                 unsafe { DeleteObject(h) };
@@ -405,6 +418,14 @@ impl App {
     /// As high as a line of its text, because the blinking cursor is as high as that. What sticks out of the field is not
     /// wiped away, and leaves dots behind.
     fn field_height(&self) -> i32 {
+        // asked for with every layout, and the same until the fonts change
+        if self.field_high.get() == 0 {
+            self.field_high.set(self.measure_field());
+        }
+        self.field_high.get()
+    }
+
+    fn measure_field(&self) -> i32 {
         let Some(f) = self.fonts.get() else { return self.dp(24) };
         let mut size = Point::default();
         unsafe {
@@ -600,6 +621,61 @@ impl App {
         rows.into_iter().filter_map(|r| all.get(r).copied()).collect()
     }
 
+    /// What is chosen, to do something with it. A row may still be there for a moment after its folder has gone, and
+    /// then its path is no longer whole: nothing must be done with half a path.
+    fn chosen(&self) -> Vec<Id> {
+        let all = self.selected();
+        let whole = {
+            let store = self.store.borrow();
+            all.iter().all(|&id: &Id| store.is_whole(self.outside(id)))
+        };
+        if !whole {
+            self.say(text::GONE);
+            return Vec::new();
+        }
+        all
+    }
+
+    /// The paths of the chosen rows, to find them again when the index is numbered anew. None: nothing is chosen.
+    fn chosen_paths(&self) -> Option<Vec<String>> {
+        // more than that was not chosen one by one, and is not worth the time
+        const MOST: isize = 1000;
+        let n = unsafe { SendMessageW(self.list.get(), 0x1032, 0, 0) };
+        if n == 0 || self.rows.borrow().is_empty() {
+            return None;
+        }
+        if n > MOST {
+            return Some(Vec::new());
+        }
+        let store = self.store.borrow();
+        let ids = self.selected().into_iter().filter(|id: &Id| !id.is_in_archive());
+        Some(ids.filter_map(|id: Id| String::from_utf8(store.path(id)).ok()).collect())
+    }
+
+    /// Chooses the rows with these paths again. When none of them is left, the first row stays chosen only while the
+    /// keyboard is in a field: in the list a key like Delete would hit a file that nobody chose.
+    fn choose_again(&self, paths: Vec<String>) {
+        let wanted: HashSet<Id> = {
+            let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+            self.store.borrow().find_paths(&paths).into_iter().flatten().collect()
+        };
+        let at: Vec<usize> = {
+            let rows = self.rows.borrow();
+            (0..rows.len()).filter(|&i: &usize| !wanted.is_empty() && wanted.contains(&rows[i])).collect()
+        };
+        let list = self.list.get();
+        unsafe {
+            if let Some(&first) = at.first() {
+                self.select(-1, false);
+                self.select(first as isize, true);
+                at[1..].iter().for_each(|&i: &usize| self.select_too(i));
+                SendMessageW(list, 0x1013, first, 0);
+            } else if GetFocus() == list {
+                self.select(-1, false);
+            }
+        }
+    }
+
     fn path(&self, id: Id) -> Vec<u16> {
         let id = self.outside(id);
         let mut p = to_utf16(&self.store.borrow().path(id));
@@ -646,9 +722,17 @@ impl App {
             return;
         }
         let events = std::mem::take(&mut *self.events.lock().unwrap());
+        if !events.is_empty() {
+            self.forget_archives();
+        }
         let mut changed = false;
         let mut renumbered = false;
         let mut told = false;
+        let visible = unsafe { IsWindowVisible(self.window.get()) != 0 };
+        // what is chosen, by its path: looked at before the first change that gives the rows new numbers
+        let mut chosen: Option<Option<Vec<String>>> = None;
+        // what is new, to see if a file that was opened before is among it
+        let mut new: Vec<Id> = Vec::new();
         for e in events {
             let source = match &e {
                 Event::Put(s, _) | Event::Changes(s, _) | Event::Folders(s, _) | Event::Gone(s) | Event::Failed(s, _) => s,
@@ -665,6 +749,9 @@ impl App {
                     }
                     self.failed.borrow_mut().remove(&from);
                     self.gone.borrow_mut().remove(&from);
+                    if visible {
+                        chosen.get_or_insert_with(|| self.chosen_paths());
+                    }
                     // rows point into the old drive
                     self.rows.borrow_mut().clear();
                     let mut s = self.store.borrow_mut();
@@ -675,6 +762,9 @@ impl App {
                     renumbered = true;
                 }
                 Event::Gone(from) => {
+                    if visible {
+                        chosen.get_or_insert_with(|| self.chosen_paths());
+                    }
                     self.rows.borrow_mut().clear();
                     self.store.borrow_mut().remove(&from);
                     self.failed.borrow_mut().remove(&from);
@@ -684,7 +774,7 @@ impl App {
                 Event::Changes(d, states) => {
                     let again = {
                         let mut s = self.store.borrow_mut();
-                        s.apply(&d, &states);
+                        new.extend(s.apply(&d, &states));
                         s.drives.iter().any(|x| x.source == d && x.read_again)
                     };
                     if again {
@@ -693,7 +783,8 @@ impl App {
                     changed = true;
                 }
                 Event::Folders(d, folders) => {
-                    self.store.borrow_mut().apply_folders(&d, &folders);
+                    let ids = self.store.borrow_mut().apply_folders(&d, &folders);
+                    new.extend(ids);
                     changed = true;
                 }
                 Event::NoService => {
@@ -713,8 +804,10 @@ impl App {
         if told {
             unsafe { InvalidateRect(self.window.get(), null(), 0) };
         }
-        let visible = unsafe { IsWindowVisible(self.window.get()) != 0 };
         if changed {
+            if visible {
+                chosen.get_or_insert_with(|| self.chosen_paths());
+            }
             let mut s = self.store.borrow_mut();
             if s.backlog() > 20_000 {
                 s.warm(self.sort.get().0);
@@ -722,10 +815,15 @@ impl App {
             renumbered |= s.tidy();
         }
         if renumbered {
-            self.place_opened(true);
+            self.place_opened();
+        } else if !new.is_empty() {
+            self.place_new(&new);
         }
         if renumbered && visible {
             self.search(false);
+            if let Some(Some(paths)) = chosen {
+                self.choose_again(paths);
+            }
         } else if renumbered {
             self.rows.borrow_mut().clear();
         } else if changed && visible && !self.refresh.replace(true) {
@@ -741,7 +839,6 @@ impl App {
         unsafe {
             if IsWindowVisible(w) == 0 {
                 self.place();
-                self.place_opened(false);
                 self.search(false);
             }
             SendMessageW(self.edit.get(), 0xB1, 0, -1); // select what was typed, so typing replaces it
@@ -760,7 +857,10 @@ impl App {
 
     fn close(&self) {
         // only here to ask for the update: nothing stays behind
-        if self.offers.get() {
+        if self.offers.get() && self.installing.get() {
+            // Windows is asking for the administrator right now: what comes after the answer must still happen
+            unsafe { ShowWindow(self.window.get(), 0) };
+        } else if self.offers.get() {
             unsafe { PostQuitMessage(0) };
         } else {
             self.hide();
@@ -783,7 +883,6 @@ impl App {
             *self.rows.borrow_mut() = Vec::new();
             SendMessageW(self.list.get(), 0x102F, 0, 0);
             self.reset_inside();
-            self.rows.borrow_mut().clear();
         }
     }
 
@@ -880,35 +979,40 @@ impl App {
     // ---- what can be done with a file ----
 
     fn open(&self) {
-        let Some(&id) = self.selected().first() else { return };
+        let Some(&id) = self.chosen().first() else { return };
         let mut p = self.path(id);
         p.push(0);
+        // while Windows opens it, the list may change and `id` may become another file
+        let id = self.outside(id);
+        let path = self.store.borrow().path(id);
         let end = p.iter().rposition(|&c| c == b'\\' as u16).unwrap_or(0);
         let mut dir = p[..end].to_vec();
         dir.push(b'\\' as u16);
         dir.push(0);
-        let r = unsafe { ShellExecuteW(self.window.get(), null(), p.as_ptr(), null(), dir.as_ptr(), 1) };
+        let (r, said_no) = unsafe {
+            let r = ShellExecuteW(self.window.get(), null(), p.as_ptr(), null(), dir.as_ptr(), 1);
+            const CANCELLED: i32 = 1223;
+            (r, std::io::Error::last_os_error().raw_os_error() == Some(CANCELLED))
+        };
         match r {
             2 | 3 => self.say(text::GONE),
-            5 | 1223 => {} // the user said no to the question of Windows
+            5 if said_no => {} // the user said no to the question of Windows
             0..=32 => self.say(text::NOT_OPENED),
             // later, because the list may be in the middle of a double click
-            _ => {
-                let path = self.store.borrow().path(self.outside(id));
-                self.was_opened(path);
-            }
+            _ => self.was_opened(id, path),
         }
     }
 
-    fn was_opened(&self, path: Vec<u8>) {
-        self.remember(path);
+    /// `id`: where it was in the index before it was opened.
+    fn was_opened(&self, id: Id, path: Vec<u8>) {
+        self.remember(id, path);
         if self.settings.borrow().close {
             unsafe { PostMessageW(self.window.get(), 0x10, 0, 0) };
         }
     }
 
     fn show_in_folder(&self) {
-        let Some(&id) = self.selected().first() else { return };
+        let Some(&id) = self.chosen().first() else { return };
         let mut args = utf16("/select,\"");
         args.extend(self.path(id));
         args.extend([b'"' as u16, 0]);
@@ -919,9 +1023,11 @@ impl App {
 
     /// Puts the paths on the clipboard as text, and with `files` also so that they can be pasted in a folder.
     fn copy(&self, files: bool) {
-        let ids = self.selected();
+        let ids = self.chosen();
         // what lies in an archive is no file that could be copied
-        let files = files && !ids.iter().any(|id| id.is_in_archive());
+        const MOST_FILES: usize = 10_000;
+        let wanted = files;
+        let files = files && ids.len() <= MOST_FILES && !ids.iter().any(|id| id.is_in_archive());
         let paths: Vec<Vec<u16>> = ids.into_iter().map(|id| self.whole_path(id)).collect();
         if paths.is_empty() {
             return;
@@ -931,7 +1037,8 @@ impl App {
         text.push(0);
         unsafe {
             if OpenClipboard(self.window.get()) == 0 {
-                return;
+                // another program holds it right now
+                return self.say(text::NOT_COPIED);
             }
             EmptyClipboard();
             let put = |format: u32, b: &[u8]| {
@@ -944,7 +1051,7 @@ impl App {
                 }
             };
             put(13, &bytes(&text));
-            if files && paths.len() <= 10_000 {
+            if files {
                 // where the list begins, no point, UTF-16
                 let mut drop: Vec<u8> = [20u32, 0, 0, 0, 1].iter().flat_map(|n| n.to_le_bytes()).collect();
                 for p in &paths {
@@ -956,7 +1063,11 @@ impl App {
             }
             CloseClipboard();
         }
-        self.say(if files { text::COPIED_FILES } else { text::COPIED });
+        self.say(match (files, wanted && paths.len() > MOST_FILES) {
+            (true, _) => text::COPIED_FILES,
+            (false, true) => text::COPIED_ONLY_PATHS,
+            (false, false) => text::COPIED,
+        });
     }
 
     fn install_service(&self) {
@@ -1103,7 +1214,7 @@ impl App {
     }
 
     fn row_menu(&self, by_key: bool) {
-        if self.selected().is_empty() {
+        if self.chosen().is_empty() {
             return;
         }
         let mut p = Point::default();
@@ -1147,12 +1258,23 @@ impl App {
         unsafe { FillRect(dc, &Rect { left, top, right, bottom }, self.brushes[brush]) };
     }
 
-    fn paint(&self, dc: H, r: Rect) {
+    /// The last line changes most often: with every row that is chosen, and while files are read.
+    fn redraw_status(&self) {
+        let r = self.client();
+        let status = Rect { top: r.bottom - self.dp(STATUS), ..r };
+        unsafe { InvalidateRect(self.window.get(), &status, 0) };
+    }
+
+    /// `part`: what has to be drawn anew. Everything may be drawn, but what lies outside is not seen.
+    fn paint(&self, dc: H, r: Rect, part: Rect) {
         let Some(f) = self.fonts.get() else { return };
         let dp = |n| self.dp(n);
         let pen = Pen { dc };
         unsafe { SetBkMode(dc, 1) };
         self.fill(dc, 0, 0, r.right, r.bottom, 0);
+        if part.top >= r.bottom - dp(STATUS) {
+            return self.paint_status(&pen, &f, r);
+        }
         let page = self.page.get();
         if page != Page::Search {
             if page != Page::Ask {
@@ -1168,9 +1290,7 @@ impl App {
             } else {
                 self.paint_question(&pen, &f, r);
             }
-            self.fill(dc, 0, r.bottom - dp(STATUS) - 1, r.right, r.bottom - dp(STATUS), 3);
-            self.paint_note(&pen, &f, r, dp(SIDE));
-            return;
+            return self.paint_status(&pen, &f, r);
         }
         unsafe { DrawIconEx(dc, dp(SIDE), (dp(TOP) - dp(24)) / 2, self.logo.get(), dp(24), dp(24), 0, null_mut(), 3) };
         // three square dots for the menu
@@ -1211,20 +1331,29 @@ impl App {
         if rows == 0 {
             self.paint_empty(&pen, &f, r);
         }
+        self.paint_status(&pen, &f, r);
+    }
 
+    /// The last line of the window, with the line above it.
+    fn paint_status(&self, pen: &Pen, f: &Fonts, r: Rect) {
+        let dp = |n| self.dp(n);
         let top = r.bottom - dp(STATUS);
-        self.fill(dc, 0, top - 1, r.right, top, 3);
+        self.fill(pen.dc, 0, top - 1, r.right, top, 3);
         let mut x = dp(SIDE);
+        if self.page.get() != Page::Search {
+            return self.paint_note(pen, f, r, x);
+        }
         if !self.query.borrow().is_empty() {
+            let rows = self.rows.borrow().len();
             let s = text::results(rows, unsafe { SendMessageW(self.list.get(), 0x1032, 0, 0) } as usize);
             let s = utf16(&s);
-            unsafe { SelectObject(dc, f.note) };
+            unsafe { SelectObject(pen.dc, f.note) };
             let w = pen.width(&s);
             pen.runs(&[(s, f.note, QUIET)], x, w, top, r.bottom);
             x += w + dp(SIDE);
         }
-        x = self.paint_progress(&pen, &f, r, x);
-        self.paint_note(&pen, &f, r, x);
+        x = self.paint_progress(pen, f, r, x);
+        self.paint_note(pen, f, r, x);
     }
 
     /// What there is to tell, at the right of the last row.
@@ -1373,7 +1502,7 @@ impl App {
 
     /// Keys that work in the field and in the list. True when the key is used up.
     fn key(&self, key: u32, in_list: bool) -> bool {
-        let (ctrl, shift) = (down(0x11), down(0x10));
+        let (ctrl, shift) = (ctrl_down(), down(0x10));
         let list = self.list.get();
         match key {
             0x1B => self.hide(),
@@ -1454,7 +1583,11 @@ impl App {
             // Alt+Enter, as in the Explorer
             0x104 if w == 0x0D => {
                 self.swallow.set(true);
-                self.properties();
+                // held down, the key comes again and again: one window is enough
+                const WAS_DOWN: isize = 1 << 30;
+                if l & WAS_DOWN == 0 {
+                    self.properties();
+                }
                 Some(0)
             }
             0x100 => {
@@ -1467,7 +1600,7 @@ impl App {
             0x102 if in_list => unsafe {
                 if w >= 32 || w == 8 {
                     SetFocus(self.edit.get());
-                    SendMessageW(self.edit.get(), 0xB1, usize::MAX >> 1, -1);
+                    SendMessageW(self.edit.get(), 0xB1, END, -1);
                     SendMessageW(self.edit.get(), m, w, l);
                 }
                 Some(0)
@@ -1496,6 +1629,9 @@ impl App {
         if m == 0x201 || m == 0x204 {
             self.end_capture();
         }
+        if m == 0x106 && self.capture.get() {
+            return Some(0); // or Alt+Space, taken as the new shortcut, would open the menu of the window too
+        }
         if m != 0x100 && m != 0x104 && m != 0x102 {
             return None;
         }
@@ -1513,7 +1649,7 @@ impl App {
             (_, 0x1B) => self.go(Page::Search),
             (_, 0x0D | 0x20) => self.press_line(row),
             (_, 0x2E) if can_go => self.press_line(row),
-            (_, 0x5A) if down(0x11) => self.undo(),
+            (_, 0x5A) if ctrl_down() => self.undo(),
             _ => return None,
         }
         Some(0)
@@ -1727,11 +1863,7 @@ impl App {
                 -5 => self.row_menu(false),
                 -109 => self.drag(),
                 // selection
-                -101 | -115 => {
-                    let r = self.client();
-                    let status = Rect { top: r.bottom - self.dp(STATUS), ..r };
-                    InvalidateRect(self.window.get(), &status, 0);
-                }
+                -101 | -115 => self.redraw_status(),
                 _ => {}
             }
         }
@@ -1746,20 +1878,30 @@ impl App {
                     let mut p: Paint = std::mem::zeroed();
                     let dc = BeginPaint(h, &mut p);
                     let r = self.client();
-                    let mem = CreateCompatibleDC(dc);
-                    let bitmap = CreateCompatibleBitmap(dc, r.right, r.bottom);
-                    let old = SelectObject(mem, bitmap);
-                    self.paint(mem, r);
-                    BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, 0x00CC_0020);
-                    SelectObject(mem, old);
-                    DeleteObject(bitmap);
-                    DeleteDC(mem);
+                    // a picture only as large as the part that Windows wants drawn anew, with the same places in it
+                    let part = p.rect;
+                    let (wide, high) = (part.right - part.left, part.bottom - part.top);
+                    if wide > 0 && high > 0 {
+                        let mem = CreateCompatibleDC(dc);
+                        let bitmap = CreateCompatibleBitmap(dc, wide, high);
+                        let old = SelectObject(mem, bitmap);
+                        SetViewportOrgEx(mem, -part.left, -part.top, null_mut());
+                        self.paint(mem, r, part);
+                        BitBlt(dc, part.left, part.top, wide, high, mem, part.left, part.top, 0x00CC_0020);
+                        SelectObject(mem, old);
+                        DeleteObject(bitmap);
+                        DeleteDC(mem);
+                    }
                     EndPaint(h, &p);
                 }
                 0x14 => return Some(1),
                 0x10 => self.close(),
                 // another window comes to the front
-                0x06 if w & 0xFFFF == 0 => self.was_in.set(GetFocus()),
+                0x06 if w & 0xFFFF == 0 => {
+                    self.was_in.set(GetFocus());
+                    // the keys go to the other window now
+                    self.end_capture();
+                }
                 // back again: typing goes on where it was
                 0x06 if !self.edit.get().is_null() => {
                     let was = self.was_in.get();
@@ -1790,7 +1932,10 @@ impl App {
                 // the frame would be drawn light for a moment when the window loses the focus
                 0x86 => return Some(DefWindowProcW(h, m, w, -1)),
                 0x111 if l as H == self.edit.get() && w >> 16 == 0x300 => self.search(false),
-                0x111 if l as H == self.inside.field.get() && w >> 16 == 0x300 => self.search(false),
+                // not when it is emptied because the window goes away: nobody sees what that search finds
+                0x111 if l as H == self.inside.field.get() && w >> 16 == 0x300 && IsWindowVisible(h) != 0 => {
+                    self.search(false)
+                }
                 0x113 if w == TIMER_INSIDE => {
                     KillTimer(h, TIMER_INSIDE);
                     self.send_inside();

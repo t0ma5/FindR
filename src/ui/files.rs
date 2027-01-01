@@ -72,7 +72,7 @@ impl App {
 
     pub fn start_rename(&self) {
         self.end_rename(false);
-        let Some(&id) = self.selected().first() else { return };
+        let Some(&id) = self.chosen().first() else { return };
         let path = self.path(id);
         if let Some(why) = self.fixed(id) {
             return self.say(why);
@@ -154,7 +154,7 @@ impl App {
     // ---- delete ----
 
     pub fn delete(&self) {
-        let ids = self.selected();
+        let ids = self.chosen();
         if let Some(why) = ids.iter().find_map(|&id| self.fixed(id)) {
             return self.say(why);
         }

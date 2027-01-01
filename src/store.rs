@@ -112,19 +112,63 @@ fn merge<T: Copy>(a: &[T], b: &[T], cmp: &(dyn Fn(&T, &T) -> Ordering + Sync)) -
 }
 
 /// Puts more things into a list that is in order already, without looking at all of it. `down`: the largest first.
-pub fn merge_in<T: Copy, K: Ord>(list: &[T], more: Vec<T>, down: bool, key: impl Fn(T) -> K) -> Vec<T> {
-    let mut more: Vec<(K, T)> = more.into_iter().map(|t| (key(t), t)).collect();
-    more.sort_by(|a, b| if down { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) });
+/// Each new thing comes with its key, and `against` says where something in the list stands to a key.
+pub fn merge_in<T: Copy, K: Ord>(
+    list: &[T],
+    mut more: Vec<(K, T)>,
+    down: bool,
+    against: impl Fn(T, &K) -> Ordering,
+) -> Vec<T> {
+    more.sort_by(|a: &(K, T), b: &(K, T)| if down { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) });
     let mut out = Vec::with_capacity(list.len() + more.len());
     let mut rest = list;
     for (k, t) in more {
-        let n = rest.partition_point(|&x| if down { key(x) >= k } else { key(x) <= k });
+        let after = if down { Ordering::Less } else { Ordering::Greater };
+        let n = rest.partition_point(|&x: &T| against(x, &k) != after);
         out.extend_from_slice(&rest[..n]);
         out.push(t);
         rest = &rest[n..];
     }
     out.extend_from_slice(rest);
     out
+}
+
+/// Where something stands in one of the four orders, for things that are not in the index: what was found in an
+/// archive. What an order doesn't look at stays 0 or empty. The texts are in small letters, the name without accents.
+#[derive(PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub struct Key {
+    pub drive: usize,
+    pub number: u64,
+    pub folder: Vec<u8>,
+    pub name: Vec<u8>,
+}
+
+impl Key {
+    /// `drive`: the number of the drive it lies on. `folder` and `name` as they are written.
+    pub fn new(sort: Sort, drive: usize, folder: &[u8], name: &str, size: u64, mtime: u32) -> Key {
+        let (mut tmp, mut plain) = (Vec::new(), Vec::new());
+        crate::index::simplify(&name.encode_utf16().collect::<Vec<u16>>(), &mut tmp, &mut plain);
+        let number = match sort {
+            Sort::Size => size,
+            Sort::Date => mtime as u64,
+            _ => 0,
+        };
+        match sort {
+            Sort::Path => Key { drive, number, folder: folder.to_ascii_lowercase(), name: plain },
+            _ => Key { number, name: plain, ..Default::default() },
+        }
+    }
+}
+
+/// Which paths have a name of each length.
+fn by_length(paths: &[&str]) -> Vec<Vec<usize>> {
+    let mut by_len: Vec<Vec<usize>> = Vec::new();
+    for (k, p) in paths.iter().enumerate() {
+        let n = p.len() - p.rfind('\\').map_or(0, |i| i + 1);
+        by_len.resize_with(by_len.len().max(n + 1), Vec::new);
+        by_len[n].push(k);
+    }
+    by_len
 }
 
 /// Compares two items in full.
@@ -179,20 +223,23 @@ impl Store {
         self.drives.retain(|d| d.source != source);
     }
 
-    pub fn apply(&mut self, source: &str, states: &[State]) {
-        self.change(source, |x, slots| states.iter().for_each(|s| x.apply(s, slots)));
+    /// Returns what is new or has another size or date now.
+    pub fn apply(&mut self, source: &str, states: &[State]) -> Vec<Id> {
+        self.change(source, |x, slots| states.iter().for_each(|s| x.apply(s, slots)))
     }
 
-    pub fn apply_folders(&mut self, source: &str, folders: &[Listing]) {
-        self.change(source, |x, slots| folders.iter().for_each(|(below, e)| x.apply_folder(below, e, slots)));
+    /// Returns what is new or has another size or date now.
+    pub fn apply_folders(&mut self, source: &str, folders: &[Listing]) -> Vec<Id> {
+        self.change(source, |x, slots| folders.iter().for_each(|(below, e)| x.apply_folder(below, e, slots)))
     }
 
-    fn change(&mut self, source: &str, f: impl FnOnce(&mut Index, &mut Vec<u32>)) {
-        let Some(d) = self.drives.iter().position(|x| x.source == source) else { return };
+    fn change(&mut self, source: &str, f: impl FnOnce(&mut Index, &mut Vec<u32>)) -> Vec<Id> {
+        let Some(d) = self.drives.iter().position(|x| x.source == source) else { return Vec::new() };
         let mut slots = Vec::new();
         f(&mut self.drives[d], &mut slots);
+        let ids: Vec<Id> = slots.into_iter().map(|s| Id::new(d, s as usize)).collect();
         if self.ready {
-            self.touched.extend(slots.into_iter().map(|s| Id::new(d, s as usize)));
+            self.touched.extend_from_slice(&ids);
             if self.touched.len() > 100_000 {
                 self.ready = false; // sorting everything again is cheaper now
             }
@@ -200,6 +247,7 @@ impl Store {
         if !self.ready {
             self.touched = Vec::new();
         }
+        ids
     }
 
     /// Brings the sizes of folders up to date. True when one changed.
@@ -364,30 +412,84 @@ impl Store {
         i < x.len() && !x.is_dead(i) && path.as_bytes().ends_with(x.names.get(i)) && x.path(i) == path.as_bytes()
     }
 
-    /// Where these paths are. One pass over all names, and most are ruled out by their length.
-    pub fn find_paths(&self, paths: &[&str]) -> Vec<Option<Id>> {
-        let mut by_len: Vec<Vec<usize>> = Vec::new();
-        for (k, p) in paths.iter().enumerate() {
-            let n = p.len() - p.rfind('\\').map_or(0, |i| i + 1);
-            by_len.resize_with(by_len.len().max(n + 1), Vec::new);
-            by_len[n].push(k);
+    /// Its folders lead up to the drive. Not so for a moment when a folder has gone and what was in it is still there:
+    /// then the path is only the end of one.
+    pub fn is_whole(&self, id: Id) -> bool {
+        let x = &self.drives[id.drive()];
+        let mut at = id.slot();
+        for _ in 0..4097 {
+            match x.above(at) {
+                Some(up) => at = up,
+                None => break,
+            }
         }
+        // the drive itself is its own parent
+        x.by_rec.get(x.parent[at] as usize) == Some(&(at as u32))
+    }
+
+    /// Where something stands to a key that was made for this order. The same order as `compare`.
+    pub fn against(&self, id: Id, k: &Key, sort: Sort) -> Ordering {
+        let (x, i) = (&self.drives[id.drive()], id.slot());
+        let first = match sort {
+            Sort::Name => Ordering::Equal,
+            Sort::Size => x.size(i).cmp(&k.number),
+            Sort::Date => (x.mtime[i] as u64).cmp(&k.number),
+            Sort::Path => id.drive().cmp(&k.drive).then_with(|| by_name(&x.folder(i), &k.folder)),
+        };
+        first.then_with(|| by_name(x.search_name(i), &k.name))
+    }
+
+    /// The key of something in the index.
+    pub fn key(&self, id: Id, sort: Sort) -> Key {
+        let (x, i) = (&self.drives[id.drive()], id.slot());
+        let name = x.search_name(i).to_ascii_lowercase();
+        match sort {
+            Sort::Name => Key { name, ..Default::default() },
+            Sort::Size => Key { number: x.size(i), name, ..Default::default() },
+            Sort::Date => Key { number: x.mtime[i] as u64, name, ..Default::default() },
+            Sort::Path => Key { drive: id.drive(), number: 0, folder: x.folder(i).to_ascii_lowercase(), name },
+        }
+    }
+
+    /// Where these paths are. One pass over the lengths of all names: only a name as long as one that is looked for
+    /// is read at all.
+    pub fn find_paths(&self, paths: &[&str]) -> Vec<Option<Id>> {
+        let by_len = by_length(paths);
         let mut out = vec![None; paths.len()];
         // file lists last: what is really there counts more
         for offline in [false, true] {
-            for (d, x) in self.drives.iter().enumerate().filter(|d| d.1.offline == offline) {
-                for i in 0..x.len() {
-                    let name = x.names.get(i);
-                    for &k in by_len.get(name.len()).into_iter().flatten() {
-                        let id = Id::new(d, i);
-                        if out[k].is_none() && paths[k].as_bytes().ends_with(name) && self.is_at(id, paths[k]) {
-                            out[k] = Some(id);
-                        }
+            for (d, x) in self.drives.iter().enumerate().filter(|d: &(usize, &Index)| d.1.offline == offline) {
+                for (i, w) in x.names.off.windows(2).enumerate() {
+                    let n = (w[1] - w[0]) as usize - 1;
+                    if by_len.get(n).is_some_and(|l: &Vec<usize>| !l.is_empty()) {
+                        self.fits(Id::new(d, i), paths, &by_len[n], &mut out);
                     }
                 }
             }
         }
         out
+    }
+
+    /// The same, but only among these: what has just changed.
+    pub fn find_paths_among(&self, paths: &[&str], ids: &[Id]) -> Vec<Option<Id>> {
+        let by_len = by_length(paths);
+        let mut out = vec![None; paths.len()];
+        for &id in ids {
+            let Some(x) = self.drives.get(id.drive()).filter(|x: &&Index| id.slot() < x.len()) else { continue };
+            if let Some(l) = by_len.get(x.names.get(id.slot()).len()) {
+                self.fits(id, paths, l, &mut out);
+            }
+        }
+        out
+    }
+
+    fn fits(&self, id: Id, paths: &[&str], maybe: &[usize], out: &mut [Option<Id>]) {
+        let name = self.drives[id.drive()].names.get(id.slot());
+        for &k in maybe {
+            if out[k].is_none() && paths[k].as_bytes().ends_with(name) && self.is_at(id, paths[k]) {
+                out[k] = Some(id);
+            }
+        }
     }
 
     pub fn path(&self, id: Id) -> Vec<u8> {
@@ -418,10 +520,119 @@ mod tests {
 
     #[test]
     fn merges_in_order() {
-        assert_eq!(merge_in(&[1, 3, 5], vec![4, 0, 9, 3], false, |x| x), [0, 1, 3, 3, 4, 5, 9]);
-        assert_eq!(merge_in(&[5, 3, 1], vec![4, 0, 9], true, |x| x), [9, 5, 4, 3, 1, 0]);
-        assert_eq!(merge_in(&[], vec![2, 1], false, |x| x), [1, 2]);
-        assert_eq!(merge_in(&[2, 1], vec![], true, |x| x), [2, 1]);
+        let keyed = |v: &[i32]| v.iter().map(|&x| (x, x)).collect::<Vec<(i32, i32)>>();
+        let against = |x: i32, k: &i32| x.cmp(k);
+        assert_eq!(merge_in(&[1, 3, 5], keyed(&[4, 0, 9, 3]), false, against), [0, 1, 3, 3, 4, 5, 9]);
+        assert_eq!(merge_in(&[5, 3, 1], keyed(&[4, 0, 9]), true, against), [9, 5, 4, 3, 1, 0]);
+        assert_eq!(merge_in(&[], keyed(&[2, 1]), false, against), [1, 2]);
+        assert_eq!(merge_in(&[2, 1], keyed(&[]), true, against), [2, 1]);
+    }
+
+    fn small() -> Store {
+        let it = |rec: u32, parent: u32, name: &str, dir: bool| (rec, parent, name.to_string(), dir);
+        let items = [
+            it(30, 5, "a", true),
+            it(31, 30, "b", true),
+            it(32, 31, "c.txt", false),
+            it(33, 30, "z.txt", false),
+            it(34, 5, "readme", true),
+            it(35, 5, "readme.txt", false),
+            it(36, 5, "Readme 2.txt", false),
+            it(37, 34, "Émile.txt", false),
+            it(38, 31, "eagle.txt", false),
+        ];
+        let mut s = Store::new();
+        s.put("C:", vec![Index::build(fake::volume(&items), "C:", &[])]);
+        s
+    }
+
+    /// What is found in archives is put into the rows by its key: the rows must be in the order of the keys.
+    #[test]
+    fn keys_give_the_order_of_the_rows() {
+        let mut s = small();
+        s.put("D:", vec![Index::build(fake::random(3000, 5), "D:", &[])]);
+        for sort in [Sort::Name, Sort::Path, Sort::Size, Sort::Date] {
+            let rows = s.find(&Query::parse("*"), sort);
+            assert_eq!(rows.len(), s.len());
+            for w in rows.windows(2) {
+                let (a, b) = (s.key(w[0], sort), s.key(w[1], sort));
+                // two folders with the same path may come in any order
+                if sort == Sort::Path && a.folder == b.folder && s.drives[w[0].drive()].parent[w[0].slot()] != s.drives[w[1].drive()].parent[w[1].slot()] {
+                    continue;
+                }
+                assert_ne!(s.against(w[0], &b, sort), Ordering::Greater, "{sort:?}");
+                assert_ne!(a.cmp(&b), Ordering::Greater, "{sort:?}");
+            }
+            for &id in rows.iter().step_by(97) {
+                assert_eq!(s.against(id, &s.key(id, sort), sort), Ordering::Equal);
+            }
+        }
+    }
+
+    #[test]
+    fn found_in_an_archive_goes_to_its_place() {
+        let mut s = small();
+        let path = |s: &Store, id: Id| String::from_utf8(s.path(id)).unwrap();
+        for down in [false, true] {
+            let mut rows = s.find(&Query::parse("*"), Sort::Path);
+            if down {
+                rows.reverse();
+            }
+            // as if it lay in C:\a\b\arch.zip
+            let k = Key::new(Sort::Path, 0, b"C:\\a\\B\\arch.zip", "Inner.txt", 0, 0);
+            let new = Id::in_archive(0);
+            let all = merge_in(&rows, vec![(k, new)], down, |id: Id, k: &Key| s.against(id, k, Sort::Path));
+            let at = all.iter().position(|&id| id == new).unwrap();
+            let (before, after) = if down { (at + 1, at - 1) } else { (at - 1, at + 1) };
+            assert_eq!(path(&s, all[before]), "C:\\a\\b\\eagle.txt");
+            assert_eq!(path(&s, all[after]), "C:\\readme\\Émile.txt");
+        }
+        // by name: without accents, and a name that is the beginning of another comes first
+        let rows = s.find(&Query::parse("*"), Sort::Name);
+        let keys = ["eagle", "Emile.zip", "readme.md"].map(|n| Key::new(Sort::Name, 0, b"", n, 0, 0));
+        let new: Vec<(Key, Id)> = keys.into_iter().enumerate().map(|(i, k)| (k, Id::in_archive(i))).collect();
+        let all = merge_in(&rows, new, false, |id: Id, k: &Key| s.against(id, k, Sort::Name));
+        let names: Vec<String> = all
+            .iter()
+            .map(|&id| if id.is_in_archive() { format!("<{}>", id.slot()) } else { path(&s, id) })
+            .map(|p| p.rsplit('\\').next().unwrap().to_string())
+            .collect();
+        let at = |n: &str| names.iter().position(|x| x == n).unwrap();
+        assert!(at("<0>") < at("eagle.txt") && at("Émile.txt") < at("<1>") && at("<1>") < at("readme"));
+        assert!(at("Readme 2.txt") < at("<2>") && at("<2>") < at("readme.txt"), "{names:?}");
+        // the same date: then by name
+        let z = s.find(&Query::parse("z.txt"), Sort::Date)[0].slot();
+        let date = s.drives[0].mtime[z];
+        let rows = s.find(&Query::parse("*"), Sort::Date);
+        let k = |n: &str| Key::new(Sort::Date, 0, b"", n, 0, date);
+        let all = merge_in(&rows, vec![(k("zz"), Id::in_archive(1)), (k("y"), Id::in_archive(0))], false, |id: Id, k: &Key| {
+            s.against(id, k, Sort::Date)
+        });
+        let z = all.iter().position(|&id| !id.is_in_archive() && path(&s, id).ends_with("z.txt")).unwrap();
+        assert_eq!((all[z - 1], all[z + 1]), (Id::in_archive(0), Id::in_archive(1)));
+    }
+
+    #[test]
+    fn paths_are_found_again() {
+        let mut s = small();
+        let paths = ["C:\\a\\b\\c.txt", "C:\\a\\c.txt", "C:\\readme", "C:", "C:\\gone\\readme.txt", "C:\\a\\b\\new.txt"];
+        let found = s.find_paths(&paths);
+        let there: Vec<bool> = found.iter().map(Option::is_some).collect();
+        assert_eq!(there, [true, false, true, true, false, false]);
+        for (p, id) in paths.iter().zip(&found) {
+            assert!(id.is_none_or(|id| s.is_at(id, p)));
+        }
+        // saved anew: another record takes the place of the old one, and a new file comes
+        let state = |rec: u32, name: &str| State { rec, dir: false, size: 1, mtime: 1, names: vec![(31, name.as_bytes().to_vec())] };
+        let old = found[0].unwrap();
+        let mut new = s.apply("C:", &[State { rec: 32, ..Default::default() }]);
+        new.extend(s.apply("C:", &[state(50, "c.txt"), state(51, "new.txt")]));
+        assert!(!s.is_at(old, paths[0]));
+        let again = s.find_paths_among(&paths, &new);
+        assert!(again[0].is_some_and(|id| id != old && s.is_at(id, paths[0])) && again[5].is_some());
+        assert_eq!(again.iter().flatten().count(), 2);
+        assert_eq!(s.find_paths(&paths)[0], again[0]);
+        assert!(s.find_paths_among(&paths, &[Id::new(9, 1), Id::new(0, 1 << 20)]).iter().all(Option::is_none));
     }
 
     #[test]
