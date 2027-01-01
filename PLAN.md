@@ -118,7 +118,9 @@ as service (LocalSystem)            as app (normal user)
   sends names, sizes, dates ----->    search, window, shortcut
 ```
 
-- **Service.** Answers only "read volume X" and "changes on X since N". Takes no paths and writes nothing. It parses the
+- **Service.** Answers only "read volume X" and "changes on X since N". Takes no paths and writes no files; on a drive
+  without a change journal it turns the journal on. The app checks that the other end of the pipe is the process that
+  Windows runs as the service. It parses the
   file table itself and sends only names, sizes and dates, because raw records can hold the contents of small files of
   other users. The pipe is open only to the user who installed it, because the file table lists every user's files. It
   lives in Program Files: a service in a folder that normal programs can write to would hand them admin rights.

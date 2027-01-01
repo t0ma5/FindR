@@ -170,6 +170,8 @@ FindR reads the list of files straight from the NTFS file table. That is fast, b
 
 The window itself must not run as admin, because then every file you open from it would run as admin too. So a small Windows service reads the file table and sends names, sizes and dates to the window. The window runs as a normal program. Installing the service needs admin rights once: FindR offers it when it starts.
 
+To follow what changes, the service uses the change journal that NTFS keeps. Nearly every drive has one. If a drive has none, FindR turns it on (32 MB on that drive at most).
+
 The service reads only built-in NTFS drives. Other places can be added in the settings. The window reads those itself, with your own rights, so they need no service.
 
 ## Status
