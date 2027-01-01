@@ -3,9 +3,13 @@
 //!   check read           reads all drives and measures searching
 //!   check live FOLDER    makes, renames, moves and deletes 10,000 files in FOLDER, and compares the index that
 //!                        followed along with one that is read fresh afterwards
+//!   check text FILE...   text of documents, also of those in an archive
+//!   check names FILE...  names in archives
+//!   check meta FILE...   fields of music, photos and documents
 
 use findr_core::client::{follow, Event};
 use findr_core::index::Index;
+use findr_core::read;
 use findr_core::search::Query;
 use findr_core::store::{Sort, Store};
 use findr_core::sys;
@@ -204,11 +208,52 @@ fn live(folder: &str) {
     }
 }
 
+/// What is in the files goes to the output, how it went to the error output.
+fn inside(what: &str, files: &[String]) {
+    use std::io::Write;
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    for (i, f) in files.iter().enumerate() {
+        let f = &std::path::absolute(f).unwrap().to_string_lossy().into_owned();
+        let t = Instant::now();
+        let (mut n, mut letters) = (0, 0);
+        let r = match what {
+            "names" => read::names(f, &mut |e| {
+                n += 1;
+                let kind = if e.dir { "folder" } else { "file" };
+                writeln!(out, "{}\t{}\t{kind}\t{}", e.size, e.mtime, e.name).is_ok()
+            }),
+            "meta" => read::meta(f).map(|m| {
+                n = 1;
+                let _ = writeln!(out, "{m:#?}");
+            }),
+            _ if read::is_archive(f) => read::texts_in(f, &|_| true, &mut |e, r| {
+                n += 1;
+                letters += r.as_ref().map_or(0, |s| s.len());
+                match r {
+                    Ok(s) => writeln!(out, "--- {}\n{s}", e.name).is_ok(),
+                    Err(why) => writeln!(out, "--- {}: {why:?}", e.name).is_ok(),
+                }
+            }),
+            _ => read::text(f, &mut |s| {
+                n += 1;
+                letters += s.len();
+                write!(out, "{s}").is_ok()
+            }),
+        };
+        let _ = out.flush();
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        eprintln!("{}: {r:?}, {n} parts, {letters} bytes, {ms:.1} ms", files[i]);
+    }
+    let (private, peak) = sys::memory();
+    eprintln!("process {:.1} MB, highest {:.1} MB", private as f64 / 1e6, peak as f64 / 1e6);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match (args.get(1).map(String::as_str), args.get(2)) {
         (Some("read"), _) => read(),
         (Some("live"), Some(folder)) => live(folder),
-        _ => eprintln!("check read | check live FOLDER"),
+        (Some(what @ ("text" | "names" | "meta")), Some(_)) => inside(what, &args[2..]),
+        _ => eprintln!("check read | check live FOLDER | check text, names or meta FILE..."),
     }
 }
