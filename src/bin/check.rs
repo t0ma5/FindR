@@ -172,6 +172,10 @@ fn live(folder: &str) {
     settle(&mut x, 1);
     let (a, b) = (list(&mut x), list(&mut fresh));
     println!("folders added up in full {} times", full.get());
+    // the sums that followed each change, against the same files added up anew
+    x.add_up(&mut Vec::new());
+    let wrong_sums = (0..x.len()).filter(|&i| x.visible.has(i) && a.get(&x.path(i)).is_some_and(|v| v.0 != x.size(i))).count();
+    println!("{wrong_sums} sizes of folders are not the sum of their files");
     println!("compared after {:.1} s, {} batches, {} and {} names", t.elapsed().as_secs_f64(), batches.get(), a.len(), b.len());
 
     let inside = base.to_str().unwrap().to_lowercase();
@@ -230,7 +234,7 @@ fn live(folder: &str) {
     settle(&mut x, 2);
     let left = list(&mut x).keys().filter(|k| String::from_utf8_lossy(k).to_lowercase().starts_with(&inside)).count();
     println!("after deleting the test folder {left} names are left of it");
-    if wrong > 0 || left > 0 || here != real + 1 {
+    if wrong > 0 || wrong_sums > 0 || left > 0 || here != real + 1 {
         std::process::exit(1);
     }
 }
