@@ -329,7 +329,7 @@ fn atom(text: &str, quote: Option<usize>, all: bool, strict: (bool, bool)) -> Op
     if text.is_empty() {
         return None;
     }
-    let word = |case, accents| {
+    let word = |case: bool, accents: bool| {
         if !case && !accents {
             return Pattern::Word(plain(text));
         }
