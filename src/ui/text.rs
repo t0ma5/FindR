@@ -140,7 +140,12 @@ pub mod settings {
     pub const LISTS: &str = "File lists";
     pub const ADD_LIST: &str = "Add a file list";
     pub const ADD_LIST_NOTE: &str = "A .findr list, or .efu from Everything. For drives that are not connected";
-    pub const MORE: &str = "By hand";
+    pub const MORE: &str = "Settings file";
+    pub const EXPORT: &str = "Export settings";
+    pub const EXPORT_NOTE: &str = "As a text file, to keep or for another PC. It names the folders listed here";
+    pub const IMPORT: &str = "Import settings";
+    pub const IMPORT_NOTE: &str = "They take the place of all the settings here";
+    pub const FILES: &str = "Text file (*.txt)|*.txt|All files|*.*|";
     pub const FILE: &str = "Open settings file";
     pub const FILE_NOTE: &str = "What you change in it counts when this page is opened again";
     pub const ABOUT: &str = "About";
@@ -199,6 +204,18 @@ pub fn sortable_date(seconds: u32) -> String {
 }
 
 pub const NOT_SAVED: &str = "The settings could not be saved";
+pub const EXPORTED: &str = "Settings exported";
+pub const IMPORTED: &str = "Settings imported";
+pub const NOT_IMPORTED: &str = "This is not a settings file of FindR. Nothing was changed";
+
+/// With the day, so that older copies stay.
+pub fn export_name() -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32);
+    format!("findr-settings_{}.txt", sortable_date(now).split(' ').next().unwrap_or(""))
+}
+pub fn imported_without_keys(taken: &str) -> String {
+    format!("Settings imported, but {taken} is used by another program. Your old shortcut stays")
+}
 
 pub fn press_new(old: &str) -> String {
     format!("Press the new keys, or Esc to keep {old}")

@@ -31,6 +31,8 @@ pub enum Act {
     Daily,
     AddList,
     RemoveList(usize),
+    Export,
+    Import,
     File,
     Updates,
     Source,
@@ -185,10 +187,18 @@ impl App {
         }
         self.end_settings_undo();
         let old = self.settings.replace(new.clone());
+        self.use_shortcut(new.shortcut);
         let left_out = old.exclude != new.exclude;
         self.sync(left_out, left_out || old.daily != new.daily);
         self.make_lines();
         true
+    }
+
+    fn use_shortcut(&self, new: Shortcut) {
+        if new != self.shortcut.get() {
+            self.shortcut.set(new);
+            self.taken.set(!self.register(new));
+        }
     }
 
     /// Takes over what was written into the file by hand, so that it isn't lost. True when there was something.
@@ -199,10 +209,7 @@ impl App {
             return false;
         }
         self.end_settings_undo();
-        if new.shortcut != old.shortcut {
-            self.shortcut.set(new.shortcut);
-            self.taken.set(!self.register(new.shortcut));
-        }
+        self.use_shortcut(new.shortcut);
         *self.settings.borrow_mut() = new.clone();
         let left_out = old.exclude != new.exclude;
         self.sync(left_out, left_out || old.daily != new.daily);
@@ -293,6 +300,8 @@ impl App {
         add(t::ADD_LIST, t::ADD_LIST_NOTE, Act::AddList, None);
 
         add(t::MORE, "", Act::Nothing, None);
+        add(t::EXPORT, t::EXPORT_NOTE, Act::Export, None);
+        add(t::IMPORT, t::IMPORT_NOTE, Act::Import, None);
         add(t::FILE, t::FILE_NOTE, Act::File, None);
 
         add(t::ABOUT, "", Act::Nothing, None);
@@ -364,6 +373,8 @@ impl App {
             Act::AddExclude => return self.start_pick(For::Exclude),
             Act::AddFolder => return self.start_pick(For::Folder),
             Act::AddList => return self.start_pick(For::List),
+            Act::Export => return self.export(),
+            Act::Import => return self.import(),
             Act::File => {
                 if settings::save(&old).is_err() {
                     return self.say(text::NOT_SAVED);
@@ -377,6 +388,37 @@ impl App {
             self.say(text::removed(&removed));
             *self.undo.borrow_mut() = Some(Undo::Settings(Box::new(old)));
         }
+    }
+
+    fn export(&self) {
+        use text::settings as t;
+        let Some((to, _)) = self.hold(|| self.file_box(true, &text::export_name(), t::FILES, t::EXPORT)) else { return };
+        let done = settings::export(std::path::Path::new(&to));
+        self.say(if done.is_ok() { text::EXPORTED } else { text::NOT_WRITTEN });
+    }
+
+    fn import(&self) {
+        use text::settings as t;
+        let Some((from, _)) = self.hold(|| self.file_box(false, "", t::FILES, t::IMPORT)) else { return };
+        let Some(mut new) = settings::import(std::path::Path::new(&from)) else { return self.say(text::NOT_IMPORTED) };
+        let old = self.settings.borrow().clone();
+        let wanted = new.shortcut;
+        // keys that another program has would leave no way to open FindR
+        let taken = wanted != self.shortcut.get() && !self.register(wanted);
+        if taken {
+            new.shortcut = old.shortcut;
+            self.taken.set(!self.register(self.shortcut.get()));
+        }
+        if !self.change(new) {
+            self.taken.set(!self.register(self.shortcut.get()));
+            return;
+        }
+        if taken {
+            self.say(text::imported_without_keys(&wanted.to_string()));
+        } else {
+            self.say(text::IMPORTED);
+        }
+        *self.undo.borrow_mut() = Some(Undo::Settings(Box::new(old)));
     }
 
     /// Marks "Leave out a folder" or its like, so that the page is where it was.

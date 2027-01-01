@@ -154,6 +154,28 @@ pub fn load() -> Settings {
     read().unwrap_or_else(|| parse(""))
 }
 
+/// Writes a copy of all settings, to keep or for another PC. Notes made by hand come along.
+pub fn export(to: &Path) -> io::Result<()> {
+    std::fs::write(to, read_or_first()?)
+}
+
+/// Reads such a copy. None: it can't be read, or it is some other file.
+pub fn import(from: &Path) -> Option<Settings> {
+    const MOST: u64 = 1 << 20;
+    if std::fs::metadata(from).ok()?.len() > MOST {
+        return None;
+    }
+    let text = decode(&std::fs::read(from).ok()?);
+    is_ours(&text).then(|| parse(&text))
+}
+
+/// Any text file can be chosen by mistake, and would set everything back to how it was at first.
+fn is_ours(text: &str) -> bool {
+    const NAMES: [&str; 7] = ["shortcut", "close", "remember", "exclude", "folder", "list", "daily"];
+    let text = text.trim_start_matches('\u{FEFF}');
+    text.lines().filter_map(|l| l.split_once('=')).any(|l| NAMES.contains(&l.0.trim()))
+}
+
 /// None when there is no file, or none that can be read.
 pub fn read() -> Option<Settings> {
     std::fs::read(file()).ok().map(|b| parse(&decode(&b)))
@@ -288,6 +310,28 @@ mod tests {
         assert!(s.exclude.len() == 1 && s.exclude[0].starts_with("C:\\Bj") && !s.exclude[0].contains('\u{FFFD}'));
         assert_eq!(s.shortcut.to_string(), "Alt+X");
         assert_eq!(decode(b""), "");
+    }
+
+    #[test]
+    fn knows_its_own_files() {
+        let all = Settings {
+            shortcut: Shortcut::parse("Alt+X").unwrap(),
+            close: false,
+            remember: false,
+            exclude: vec!["C:\\Küche".into(), "node_modules".into()],
+            folders: vec!["Z:".into()],
+            lists: vec!["C:\\a.findr".into()],
+            daily: true,
+        };
+        let file = std::env::temp_dir().join(format!("findr import {}.txt", std::process::id()));
+        std::fs::write(&file, with(FIRST_TEXT, &all)).unwrap();
+        assert_eq!(import(&file), Some(all));
+        // what the first file says in its notes is not a setting
+        assert!(is_ours(FIRST_TEXT) && !is_ours("# close = no\n") && !is_ours("") && !is_ours("a = b\nshopping\n"));
+        std::fs::write(&file, "some other text").unwrap();
+        assert_eq!(import(&file), None);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(import(&file), None);
     }
 
     #[test]

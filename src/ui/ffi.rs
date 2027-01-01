@@ -232,6 +232,7 @@ pub struct OpenFileName {
 
 #[link(name = "comdlg32", kind = "raw-dylib")]
 extern "system" {
+    pub fn GetOpenFileNameW(o: *mut OpenFileName) -> i32;
     pub fn GetSaveFileNameW(o: *mut OpenFileName) -> i32;
 }
 

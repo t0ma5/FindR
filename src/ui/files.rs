@@ -283,11 +283,12 @@ impl App {
 
     // ---- the box of Windows for saving ----
 
-    fn save_box(&self, filter: &str, title: &str) -> Option<(String, usize)> {
+    /// The box of Windows for a file to write, or one to read. Also which of the kinds was chosen.
+    pub fn file_box(&self, write: bool, name: &str, filter: &str, title: &str) -> Option<(String, usize)> {
         let filter: Vec<u16> = filter.split('|').flat_map(wide).chain([0]).collect();
         let title = wide(title);
         let mut file = vec![0u16; 4096];
-        let first = utf16(text::SAVE_NAME);
+        let first = utf16(name);
         file[..first.len()].copy_from_slice(&first);
         let ending = wide("txt");
         let mut o: OpenFileName = unsafe { std::mem::zeroed() };
@@ -298,16 +299,19 @@ impl App {
         o.file = file.as_mut_ptr();
         o.file_max = file.len() as u32;
         o.title = title.as_ptr();
-        // explorer style, folder must be there, keep the current folder, no "read only", ask before overwriting
-        o.flags = 0x8_0000 | 0x800 | 8 | 4 | 2;
+        // explorer style, folder must be there, keep the current folder, no "read only"
+        const ALWAYS: u32 = 0x8_0000 | 0x800 | 8 | 4;
+        const ASK_BEFORE_OVERWRITING: u32 = 2;
+        const MUST_BE_THERE: u32 = 0x1000;
+        o.flags = ALWAYS | if write { ASK_BEFORE_OVERWRITING } else { MUST_BE_THERE };
         o.ending = ending.as_ptr();
-        let ok = unsafe { GetSaveFileNameW(&mut o) };
+        let ok = unsafe { if write { GetSaveFileNameW(&mut o) } else { GetOpenFileNameW(&mut o) } };
         let n = file.iter().position(|&c| c == 0)?;
         (ok != 0).then(|| (String::from_utf16_lossy(&file[..n]), o.filter_index as usize))
     }
 
     fn choose_save(&self) -> Option<(String, Kind)> {
-        let (p, i) = self.save_box(text::SAVE_KINDS, text::SAVE_RESULTS)?;
+        let (p, i) = self.file_box(true, text::SAVE_NAME, text::SAVE_KINDS, text::SAVE_RESULTS)?;
         let kind = Kind::ALL.get(i.wrapping_sub(1)).map_or(Kind::Txt, |k| k.0);
         // "x.txt" can be what Windows added by itself while another kind was chosen
         match (p.strip_suffix(".txt"), kind) {
