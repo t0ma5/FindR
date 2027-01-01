@@ -1,6 +1,6 @@
 # FindR
 
-FindR finds files and folders by name on Windows. Press a keyboard shortcut, type, and the matching files show up while you type. Simple, light and Rust(y). The project was born as an alternative to Everything by [voidtools](https://www.voidtools.com/).
+FindR finds files and folders by name on Windows. Press a keyboard shortcut, type, and the matching files show up while you type. Simple, light, open source and Rust(y). FindR is my personal shot at building the best alternative to Everything by [voidtools](https://www.voidtools.com/).
 
 ![FindR's dark window: the word "lisbon" is typed, and 12 photos, videos, documents and folders with that word are listed](docs/pictures/names.png)
 
