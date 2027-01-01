@@ -62,9 +62,10 @@ impl App {
         let old = self.opened.list.take();
         let known = |p: &String| old.iter().find(|o| o.0 == *p).and_then(|o| o.1);
         let mut new: Vec<(String, Option<Id>)> = list.into_iter().map(|p| (known(&p), p)).map(|(i, p)| (p, i)).collect();
-        // the newest is the first
-        if let Some(first) = new.first_mut().filter(|f: &&mut (String, Option<Id>)| self.store.borrow().is_at(id, &f.0)) {
-            first.1 = Some(id);
+        // the newest is the first. Its place is known at once, so that it comes first in the next search already
+        if let Some(first) = new.first_mut() {
+            let store = self.store.borrow();
+            first.1 = if store.is_at(id, &first.0) { Some(id) } else { store.find_paths(&[first.0.as_str()])[0] };
         }
         *self.opened.list.borrow_mut() = new;
     }
