@@ -155,8 +155,8 @@ pub mod pick {
         format!("{} now, and new ones later", if n == 1 { "1 folder".to_string() } else { format!("{} folders", number(n)) })
     }
     words! {
-        HINT = "Enter opens a folder, Ctrl+Enter chooses it", "Entrar abre una carpeta, Ctrl+Entrar la elige";
-        HINT_LIST = "Enter chooses a list or opens a folder", "Entrar elige una lista o abre una carpeta";
+        HINT = "Enter opens a folder, Ctrl+Enter chooses it", "Enter abre una carpeta, Ctrl+Enter la elige";
+        HINT_LIST = "Enter chooses a list or opens a folder", "Enter elige una lista o abre una carpeta";
     }
 }
 
