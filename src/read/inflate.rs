@@ -14,6 +14,7 @@ struct Bits<'a> {
 }
 
 impl Bits<'_> {
+    #[inline(always)]
     fn fill(&mut self) {
         if let Some(b) = self.src.get(self.at..self.at + 8) {
             self.bits |= u64::from_le_bytes(b.try_into().unwrap()) << self.n;
@@ -29,6 +30,7 @@ impl Bits<'_> {
     }
 
     /// At most 16 bits.
+    #[inline(always)]
     fn take(&mut self, k: u32) -> Result<usize, Bad> {
         if self.n < k {
             self.fill();
@@ -38,6 +40,7 @@ impl Bits<'_> {
         Ok(v as usize)
     }
 
+    #[inline(always)]
     fn drop(&mut self, k: u32) -> Result<(), Bad> {
         if self.n < k {
             return Err(Bad::Broken);
@@ -88,6 +91,7 @@ impl Codes {
         Ok(c)
     }
 
+    #[inline(always)]
     fn next(&self, b: &mut Bits) -> Result<usize, Bad> {
         if b.n < 15 {
             b.fill();
