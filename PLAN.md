@@ -4,7 +4,7 @@ Press a shortcut, type, see matching files and folders at once. Dark, light on m
 The program file is `findr.exe`.
 
 Status (2027-01-02): milestones 0 and 1 are done. Milestones 2 to 5 are built and have to prove themselves in daily use.
-0.1.0 is built and waits until it has been in daily use for a few days. The portable version is put off.
+0.1.0 is released. Milestone 8 is built and comes with the next release. The portable version is put off.
 One part of milestone 3 is still open: testing with a screen reader.
 
 ## Why build it
@@ -174,7 +174,7 @@ network indexes, run history. ReFS and FAT volumes are not found by themselves, 
 
 ## Search words in version 1
 
-`two words` both · `a|b` either · `!word` not · `"exact words"` · `*.pdf` · `ext:jpg;png` · `file:` `folder:` ·
+`two words` both · `a|b` either · `!word` not · `"exact words"` · `*.pdf` · `ext:jpg;png` · `file:` `folder:` `empty:` `copies:` ·
 `a\b` across folders · `size:>100mb` · `dm:today` `dm:>2026-01-01` · `cute near:6 cat` at most 6 words apart
 
 Nobody has to know these: the menus Kind, Date, Size and Match write them into the search field. Regular expressions later,
@@ -289,7 +289,7 @@ program and run with full rights. Setup is the one for daily use.
    set by hand. Rename, delete, saving results. *Not done, still open:* testing with a screen reader.
 4. **Inside files.** *Built, in daily test.* Metadata, names in archives, text in documents, then documents in archives. Done when a test folder
    with every file type gives the right hits and FindR's own memory hasn't grown.
-5. **Release.** *Ready, waits for a few days of daily use.* Setup, start with Windows, x64 build, README, licence. GitHub installs, updates and
+5. **Release.** *Done: 0.1.0 on 2027-01-02.* Setup, start with Windows, x64 build, README, licence. GitHub installs, updates and
    removes both programs on a fresh Windows before a release. The portable version is put off.
 6. **Opened files first.** *Built, before 0.1.0.* Files opened before come first when a search finds them again: at most three,
    marked "Opened", the rest stays in order. A click on a column gives the plain order until the window opens again. Only
@@ -299,6 +299,18 @@ program and run with full rights. Setup is the one for daily use.
    a slip of the mouse never moves a file. Left out on purpose: the full right-click menu of Windows, because it loads the
    code of other programs into FindR, and a saved index of document text. Settings can be exported and imported.
    Spanish beside English, chosen by the language of Windows and not by a setting. All words are in `src/ui/text.rs`.
+8. **After 0.1.0.** *Built, not released.* The notes for the release are in `docs/releases/v0.2.0.md`.
+   - **Text around hits.** A second line in each row. The reader picks the place where most of the words stand within 120
+     letters and sends up to 240 letters with the hit. They are kept in memory until the next search.
+   - **`copies:`** Same size, then the same first 64 KB, then the same whole file, all by SHA-256 from Windows. The reader
+     makes the fingerprints, the largest files first, 5,000 at a time. Windows tells the number of each file, so that
+     hard links and two ways to one file are not taken for copies. Among 90,240 pictures 45,263 had a size that is there
+     twice, and comparing them took 13.5 s. All 1.03 million files of both drives have 893,000 such candidates.
+   - **`empty:`** About 4 ms for 1.2 million names. The service marks links (reparse points), because a link to a folder looks
+     like a folder without contents. An older service doesn't tell, so app and service have to be updated together,
+     which the setup does.
+   - **Typos.** Only when nothing was found and nothing was typed for 300 ms. Words of the names with one wrong letter, or two
+     from 8 letters on, the closest and most common first, and only if they find something. 12 to 47 ms.
 
 ## Tools
 

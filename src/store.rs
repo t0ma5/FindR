@@ -239,7 +239,7 @@ impl Store {
 
     /// Returns what is new or has another size or date now.
     pub fn apply_folders(&mut self, source: &str, folders: &[Listing]) -> Vec<Id> {
-        self.change(source, |x, slots| folders.iter().for_each(|(below, e)| x.apply_folder(below, e, slots)))
+        self.change(source, |x, slots| folders.iter().for_each(|(below, e, more)| x.apply_folder(below, e, *more, slots)))
     }
 
     fn change(&mut self, source: &str, f: impl FnOnce(&mut Index, &mut Vec<u32>)) -> Vec<Id> {

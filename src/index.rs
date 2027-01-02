@@ -456,6 +456,9 @@ impl Index {
         } else if was_excluded {
             // it came out of a folder that is left out, or has another name now: what it holds is new to us
             self.read_again = true;
+            // and until all is read again, it is missing in the folder it is in now
+            let into: Vec<u32> = keep.iter().map(|n: &&(u32, Vec<u8>)| n.0).collect();
+            into.into_iter().for_each(|p: u32| self.closed.add(p as usize));
             return;
         }
 
@@ -554,7 +557,8 @@ impl Index {
     }
 
     /// Takes over what a folder holds now. For places without file record numbers of their own.
-    pub fn apply_folder(&mut self, below: &[Vec<u8>], entries: &[Entry], touched: &mut Vec<u32>) {
+    /// `more`: it also holds something that is not among `entries`, see `closed`.
+    pub fn apply_folder(&mut self, below: &[Vec<u8>], entries: &[Entry], more: bool, touched: &mut Vec<u32>) {
         let mut at = ROOT;
         for name in below {
             let hit = (0..self.len()).find(|&i| {
@@ -562,6 +566,9 @@ impl Index {
             });
             let Some(i) = hit else { return };
             at = self.rec[i];
+        }
+        if more {
+            self.closed.add(at as usize);
         }
         let mut old: std::collections::HashMap<Vec<u8>, (u32, bool)> = (0..self.len())
             .filter(|&i| self.parent[i] == at && self.rec[i] != ROOT && !self.dead.has(i))
@@ -867,7 +874,8 @@ impl Index {
     pub fn holders(&self) -> Bits {
         let mut b = Bits::new(self.by_rec.len());
         for (i, &p) in self.parent.iter().enumerate() {
-            if p != self.rec[i] && !self.dead.has(i) {
+            // a number beyond all records is no folder here, and must not make the list that long
+            if p != self.rec[i] && !self.dead.has(i) && (p as usize) < self.by_rec.len() {
                 b.add(p as usize);
             }
         }
@@ -1192,23 +1200,38 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_of_a_place_with_something_left_out_is_not_bare() {
+        let e = |name: &str| Entry { name: name.as_bytes().to_vec(), dir: true, ..Default::default() };
+        let mut x = Index::build(fake::volume(&[it(30, 5, "seed", false)]), "E:", &[]);
+        let mut t = Vec::new();
+        x.apply_folder(&[], &[e("a"), e("b")], false, &mut t);
+        // "a" was there with nothing in it, and gets a folder that the user leaves out
+        x.apply_folder(&[b"a".to_vec()], &[], true, &mut t);
+        x.refresh();
+        let h = x.holders();
+        let bare: Vec<Vec<u8>> =
+            (0..x.len()).filter(|&i| x.visible.has(i) && x.is_bare(i, &h)).map(|i| x.names.get(i).to_vec()).collect();
+        assert_eq!(bare, [b"b".to_vec()]);
+    }
+
+    #[test]
     fn places_forget_whole_trees_and_use_their_numbers_again() {
         let e = |name: &str, dir: bool| Entry { name: name.as_bytes().to_vec(), dir, closed: false, size: 1, mtime: 1 };
         let below = |p: &[&str]| p.iter().map(|n: &&str| n.as_bytes().to_vec()).collect::<Vec<_>>();
         let mut x = Index::build(fake::volume(&[it(30, 5, "seed", false)]), "E:", &[]);
         let mut t = Vec::new();
-        x.apply_folder(&[], &[e("a", true), e("z.txt", false)], &mut t);
-        x.apply_folder(&below(&["a"]), &[e("b", true), e("f", false)], &mut t);
-        x.apply_folder(&below(&["a", "b"]), &[e("c", true), e("g", false)], &mut t);
-        x.apply_folder(&below(&["a", "b", "c"]), &[e("h", false)], &mut t);
+        x.apply_folder(&[], &[e("a", true), e("z.txt", false)], false, &mut t);
+        x.apply_folder(&below(&["a"]), &[e("b", true), e("f", false)], false, &mut t);
+        x.apply_folder(&below(&["a", "b"]), &[e("c", true), e("g", false)], false, &mut t);
+        x.apply_folder(&below(&["a", "b", "c"]), &[e("h", false)], false, &mut t);
         x.refresh();
         assert_eq!(paths(&x).len(), 8);
         let records = x.by_rec.len();
-        x.apply_folder(&[], &[e("z.txt", false)], &mut t);
+        x.apply_folder(&[], &[e("z.txt", false)], false, &mut t);
         x.refresh();
         assert_eq!(paths(&x), ["E:", "E:\\z.txt"]);
-        x.apply_folder(&[], &[e("z.txt", false), e("new", true), e("n.txt", false)], &mut t);
-        x.apply_folder(&below(&["new"]), &[e("i", false)], &mut t);
+        x.apply_folder(&[], &[e("z.txt", false), e("new", true), e("n.txt", false)], false, &mut t);
+        x.apply_folder(&below(&["new"]), &[e("i", false)], false, &mut t);
         x.refresh();
         assert_eq!(paths(&x), ["E:", "E:\\n.txt", "E:\\new", "E:\\new\\i", "E:\\z.txt"]);
         assert_eq!(x.by_rec.len(), records);

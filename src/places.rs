@@ -25,8 +25,9 @@ pub struct Entry {
     pub mtime: u32,
 }
 
-/// What one folder holds now. The path is below the root, name by name.
-pub type Listing = (Vec<Vec<u8>>, Vec<Entry>);
+/// What one folder holds now. The path is below the root, name by name. True when it holds more than these: something
+/// that is left out, or that can't be seen.
+pub type Listing = (Vec<Vec<u8>>, Vec<Entry>, bool);
 
 /// Collects names under made-up record numbers.
 struct Tree(RawVolume);
@@ -174,10 +175,11 @@ fn look_again(path: &str, changes: &[(u32, String)], exclude: &[String]) -> Vec<
     let mut out = Vec::new();
     for (_, d) in dirs {
         // not to be opened any more: then the folder above shows that it is gone
-        let Ok((entries, _)) = list(&d, exclude) else { continue };
+        // `more`: a folder that was here before is told by nobody else that it is not empty
+        let Ok((entries, more)) = list(&d, exclude) else { continue };
         let below = split_root(&d).1.iter().map(|n| n.as_bytes().to_vec()).collect();
         let entry = |(e, path, _): (Entry, String, bool)| Entry { closed: e.closed || closed.contains(&path), ..e };
-        out.push((below, entries.into_iter().map(entry).collect()));
+        out.push((below, entries.into_iter().map(entry).collect(), more));
     }
     out
 }
@@ -496,8 +498,8 @@ mod tests {
             changes.extend(more);
         }
         let mut touched = Vec::new();
-        for (below, entries) in look_again(&path, &changes, &exclude) {
-            x.apply_folder(&below, &entries, &mut touched);
+        for (below, entries, more) in look_again(&path, &changes, &exclude) {
+            x.apply_folder(&below, &entries, more, &mut touched);
         }
         x.refresh();
         x.add_up(&mut touched);

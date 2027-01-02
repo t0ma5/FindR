@@ -13,9 +13,13 @@ FindR finds files and folders by name on Windows. Press a keyboard shortcut, typ
 - **Shows what fills your drive.** Folders have a size, too: type `folder:` and click on "Size".
 - **Remembers.** Files you opened before come first.
 - **Looks inside files** when you ask for it: text in documents, names in archives, artists of songs, cameras of photos.
+- **Helps to tidy up.** It finds files that are there more than once, and empty files and folders. \*
+- **Forgives typos.** Nothing is called `recipt`? FindR asks if you meant `receipt`. \*
 - **Private.** Nothing is sent over the internet.
 
-![FindR searches inside documents: the words "rye sourdough" are found in Word, text, PDF and e-book files](docs/pictures/inside.png)
+\* New, and not in version 0.1.0 yet. It comes with the next release, like the text around what was found in a document. Who can't wait can [build it](#building).
+
+![FindR searches inside documents: the words "rye sourdough" are found in Word, text, PDF and e-book files, and each file shows the sentence they are in](docs/pictures/inside.png)
 
 ## Compared with Everything
 
@@ -83,7 +87,7 @@ To update, start the newer file: it offers to take the place of the old one. To 
 | Ctrl+1, Ctrl+2 | Switch "Inside documents" and "Inside archives" |
 | Ctrl+3 to Ctrl+6 | Open the menus Kind, Date, Size and Match |
 | Tab | Go to the next field or the list. In the list, Shift and Ctrl select several |
-| Enter | Open |
+| Enter | Open. When nothing was found: search for the word that FindR suggests |
 | Ctrl+Enter | Show in folder |
 | Alt+Enter | Properties |
 | Ctrl+Shift+C | Copy the full path |
@@ -110,6 +114,8 @@ Nobody has to remember these. The menus Kind, Date, Size and Match, below the se
 | `folder:` | Only folders, for example `folder: report` |
 | `photos\img` | Names that start with `img`, in a folder whose name ends with `photos`, and everything inside them |
 | `size:>100mb` `size:1mb..5mb` | Files by size |
+| `empty:` | Files of 0 bytes, and folders with nothing in them. `folder: empty:` finds only the folders |
+| `copies:` | Files that are there more than once, see [below](#copies) |
 | `dm:today` `dm:week` `dm:2026-03` `dm:>2026-01-15` | By date modified. Also `yesterday`, `month` and `year`, for the last 30 and 365 days |
 | `cute near:3 cat` | Both words, at most 3 words apart |
 | `kind:picture` | Also `document`, `music`, `video`, `archive` and `program` |
@@ -120,13 +126,27 @@ Nobody has to remember these. The menus Kind, Date, Size and Match, below the se
 
 With several words, one must be in the name itself, and the others may be in the names of the folders above: `lisbon menu` finds `menu.pdf` in the folder `Lisbon trip`. For everything in a folder, end its name with a backslash: `lisbon trip` finds the folder itself, `trip\` finds what is in it. Capital letters and accents make no difference: `cafe` finds `Cafés`.
 
+`empty:` rather leaves something out than calls it empty by mistake: links to other folders, folders that can't be read, folders with something in them that you left out in the settings, and everything in file lists.
+
+**Typos.** When nothing is found because a word is in no name, FindR looks for similar words in the names on your drives. Click on one, or press Enter for the first. Only words with at least 4 letters are looked at, and only such are offered that do find something.
+
+### Copies
+
+`copies:` shows files with the same content next to each other, as "1 of 3", "2 of 3" and so on, whatever they are called. It looks among the files that the other words find: `copies: kind:picture` for pictures, `copies: photos\` for everything in the folder `Photos`. It is also in the menu **Match**.
+
+Files of the same size are compared, first how they begin and then all of it, with a fingerprint (SHA-256) of their content. So files have to be read, which takes a while and can be cancelled. 90,000 pictures took 14 seconds on the laptop from the tests above. The largest files are read first. Click on "Size" to see them at the top.
+
+Several names of one file (hard links) are not copies, because deleting one of them frees no space. Some network drives don't tell which file is which. Files on two of those are not shown as copies of each other, because they could be one and the same file. Empty files don't count, and files that can't be opened are counted in the last line. `copies:` can't be combined with "Inside documents", "Inside archives" or words like `artist:`.
+
+Take care when you delete: FindR shows all the copies, also the one you want to keep.
+
 ## Looking inside files
 
 ![FindR searches inside archives: files with "invoice" in their name are found in a ZIP, 7z, RAR, TAR, TAR.GZ, CAB and ISO file](docs/pictures/archives.png)
 
 Two buttons below the search field. Both are off each time the window opens. Files are opened at that moment, so this takes longer than searching for names. Results come in one by one, and you can cancel.
 
-- **Inside documents** shows a second field, "Text inside". The first field still says which files to look at, for example `ext:pdf invoice`. In "Text inside" you can use words, `"quotes"`, `|`, `!`, `near:`, `case:` and `accents:`.
+- **Inside documents** shows a second field, "Text inside". The first field still says which files to look at, for example `ext:pdf invoice`. In "Text inside" you can use words, `"quotes"`, `|`, `!`, `near:`, `case:` and `accents:`. Below each file stands the text around what was found, at the place where most of your words are close together.
 - **Inside archives** also finds names of files in archives. With both on, documents in archives are read, too.
 
 | | Kinds |
@@ -219,6 +239,8 @@ The service reads only built-in NTFS drives. Other places can be added in the se
 ## Status
 
 Young. Not done yet: the full right-click menu of Windows, a portable version, and testing with a screen reader.
+
+Done, but not in version 0.1.0 yet: `copies:`, `empty:`, the help with typos, and the text around what was found in documents.
 
 The plan and all measurements are in [PLAN.md](PLAN.md).
 

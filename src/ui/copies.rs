@@ -17,6 +17,8 @@ pub struct Same {
     problems: Cell<[u32; PROBLEMS]>,
     /// When the rows were last put together, and how long that took.
     shown: Cell<Option<(Instant, Duration)>>,
+    /// Copies were found since then that the rows don't show yet.
+    unshown: Cell<bool>,
 }
 
 impl App {
@@ -32,6 +34,7 @@ impl App {
         *s.numbers.borrow_mut() = HashMap::new();
         s.problems.set([0; PROBLEMS]);
         s.shown.set(None);
+        s.unshown.set(false);
     }
 
     pub fn start_copies(&self) -> bool {
@@ -81,6 +84,8 @@ impl App {
                 problems.iter_mut().zip(p.problems).for_each(|(a, b)| *a += b);
                 self.inside.show_state(true, c.before + p.done, c.total, problems);
             }
+            // it may have come too early to be shown, and then nothing new comes for a long time
+            self.same.unshown.set(self.same.unshown.get() || new);
             if p.over {
                 self.same.problems.set(problems);
                 self.next_round();
@@ -88,7 +93,7 @@ impl App {
             }
             // The more there is to show, the longer it takes: at most a tenth of the time goes into that.
             let late = self.same.shown.get().is_none_or(|(at, took)| at.elapsed() > took * 10);
-            if new && late {
+            if self.same.unshown.get() && late {
                 self.show_copies();
             }
         }
@@ -110,6 +115,7 @@ impl App {
             // still waiting for a moment without typing
             None => return self.query.borrow().copies,
         };
+        self.same.unshown.set(false);
         *self.same.numbers.borrow_mut() = rows.iter().map(|r| (r.0, (r.1, r.2))).collect();
         let first = self.nobody_moved();
         self.show_rows(Query::parse(&self.typed()), rows.into_iter().map(|r| r.0).collect(), !first);

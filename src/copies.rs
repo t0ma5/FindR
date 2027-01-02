@@ -20,17 +20,17 @@ const AT_ONCE: usize = 5000;
 
 struct Member {
     id: Id,
-    /// As it was when its content was read.
+    /// As it was before its content was read.
     mtime: u32,
     /// See `Print::file`.
     file: (u32, u64),
 }
 
 pub struct Copies {
-    /// Size and place, the largest first. Each size is there at least twice.
-    todo: Vec<(u64, Id)>,
+    /// Size, place and date, the largest first. Each size is there at least twice.
+    todo: Vec<(u64, Id, u32)>,
     next: usize,
-    sent: Vec<(u64, Id)>,
+    sent: Vec<(u64, Id, u32)>,
     depth: Depth,
     /// Files of this round by their size and beginning, where that is not all of them.
     begin_alike: HashMap<(u64, [u8; 32]), Vec<Member>>,
@@ -43,7 +43,12 @@ pub struct Copies {
 /// Adds a file, unless it is there already: under another name, on another way, or told twice because the reader had to
 /// start again.
 fn add(to: &mut Vec<Member>, m: Member) {
-    let same = |o: &Member| o.id == m.id || o.file == m.file && m.file.1 != 0;
+    let same = |o: &Member| {
+        let unknown = o.file.1 == 0 && m.file.1 == 0;
+        // Some network drives give no number. Two places on them can be two ways to one file, and whoever deletes a "copy"
+        // there would lose the only one: so only what lies in the same place counts.
+        o.id == m.id || if unknown { o.id.drive() != m.id.drive() } else { o.file == m.file }
+    };
     if !to.iter().any(same) {
         to.push(m);
     }
@@ -63,8 +68,11 @@ impl Copies {
         all.sort_unstable_by(|a, b| b.0.cmp(&a.0).then((a.2.drive(), a.1, a.2 .0).cmp(&(b.2.drive(), b.1, b.2 .0))));
         // several names of one file
         all.dedup_by(|a, b| (a.1, a.2.drive()) == (b.1, b.2.drive()));
-        let todo: Vec<(u64, Id)> =
-            all.chunk_by(|a, b| a.0 == b.0).filter(|c| c.len() > 1).flatten().map(|a| (a.0, a.2)).collect();
+        // The date is written down now, and not when the answer comes: a file that is written to after it was read
+        // has another date by then, and what was read of it is no longer what it holds.
+        let dated = |a: &(u64, u32, Id)| (a.0, a.2, store.drives[a.2.drive()].mtime[a.2.slot()]);
+        let todo: Vec<(u64, Id, u32)> =
+            all.chunk_by(|a, b| a.0 == b.0).filter(|c| c.len() > 1).flatten().map(dated).collect();
         let total = todo.len();
         Copies {
             todo,
@@ -82,9 +90,11 @@ impl Copies {
     pub fn round(&mut self) -> Option<(Depth, Vec<Id>)> {
         self.before += self.sent.len();
         self.sent.clear();
+        // a round has all files of a size, so nothing more comes to those that are alone
+        self.same.retain(|_, m: &mut Vec<Member>| m.len() > 1);
         for ((size, _), m) in std::mem::take(&mut self.begin_alike) {
             if m.len() > 1 {
-                self.sent.extend(m.iter().map(|m| (size, m.id)));
+                self.sent.extend(m.iter().map(|m| (size, m.id, m.mtime)));
             }
         }
         if !self.sent.is_empty() {
@@ -113,12 +123,12 @@ impl Copies {
 
     /// `file`: its place in the round. True when there is something new to show.
     pub fn take(&mut self, store: &Store, file: usize, p: &Print) -> bool {
-        let Some(&(size, id)) = self.sent.get(file) else { return false };
-        // it has changed since its size was written down
-        if p.size != size {
+        let Some(&(size, id, mtime)) = self.sent.get(file) else { return false };
+        // it has changed since its size and date were written down
+        if p.size != size || store.drives[id.drive()].mtime[id.slot()] != mtime {
             return false;
         }
-        let m = Member { id, mtime: store.drives[id.drive()].mtime[id.slot()], file: p.file };
+        let m = Member { id, mtime, file: p.file };
         if self.depth == Depth::Start && size > START {
             add(self.begin_alike.entry((size, p.digest)).or_default(), m);
             return false;
@@ -242,6 +252,45 @@ mod tests {
         assert_eq!(c.rows(&s, Sort::Name, false).len(), 12_000);
         c.stop();
         assert!(c.round().is_none() && c.rows(&s, Sort::Name, false).len() == 12_000);
+    }
+
+    /// Written to after it was sent to be read: what was read of it may be what it held before.
+    #[test]
+    fn changed_while_it_was_read_is_no_copy() {
+        let mut s = store(&[(30, "a", 5), (31, "b", 5)]);
+        let q = Query::parse("copies:");
+        let rows = s.find(&q, Sort::Name);
+        let mut c = Copies::new(&s, &rows);
+        c.round();
+        let new = State { rec: 31, size: 5, mtime: 99, names: vec![(5, b"b".to_vec())], ..Default::default() };
+        s.apply("C:", &[new]);
+        s.find(&q, Sort::Name);
+        for k in [0, 1] {
+            c.take(&s, k, &Print { digest: [1; 32], size: 5, file: (1, 30 + k as u64) });
+        }
+        assert!(c.rows(&s, Sort::Name, false).is_empty());
+    }
+
+    /// Two network places that don't tell which file is which: it could be the same one.
+    #[test]
+    fn unknown_files_of_two_places_are_no_copies() {
+        let mut s = store(&[(30, "a", 5), (31, "b", 5)]);
+        let other = fake::volume(&[(30, 5, "a".to_string(), false)]);
+        let mut x = Index::build(other, "N:", &[]);
+        x.source = "N:".to_string();
+        s.put("N:", vec![x]);
+        let rows = s.find(&Query::parse("copies:"), Sort::Name);
+        let (here, there): (Vec<Id>, Vec<Id>) = rows.iter().partition(|id| id.drive() == 0);
+        let member = |id: Id, number: u64| Member { id, mtime: 0, file: (1, number) };
+        let count = |all: [Member; 2]| {
+            let mut to = Vec::new();
+            all.into_iter().for_each(|m| add(&mut to, m));
+            to.len()
+        };
+        assert_eq!(count([member(here[0], 0), member(there[0], 0)]), 1);
+        assert_eq!(count([member(here[0], 0), member(here[1], 0)]), 2);
+        assert_eq!(count([member(here[0], 7), member(there[0], 0)]), 2);
+        assert_eq!(count([member(here[0], 7), member(there[0], 7)]), 1);
     }
 
     /// The same file on two ways, for example through a drive letter that stands for a folder.
