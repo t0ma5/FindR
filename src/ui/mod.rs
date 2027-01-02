@@ -69,6 +69,9 @@ const ROW: i32 = 36;
 const AROUND: i32 = 20;
 const STATUS: i32 = 32;
 const SIDE: i32 = 20;
+const SIDE_OF_MENU: i32 = 12;
+const TICK: i32 = 16;
+const BEFORE_TICK: i32 = 12;
 const EDGE: i32 = 5;
 const MENU: i32 = 56;
 
@@ -237,6 +240,8 @@ struct MenuEntry {
     sign: u32,
     len: u32,
     text: *const u16,
+    /// The menu has room for ticks.
+    ticks: bool,
 }
 
 impl MenuEntry {
@@ -246,6 +251,30 @@ impl MenuEntry {
 }
 
 const OF_A_MENU: u32 = 1;
+
+/// Two strokes with soft edges, which GDI has no lines for.
+fn tick(dc: H, left: i32, top: i32, size: i32, back: u32) {
+    // in sixteenths of its size
+    const STROKES: [[f32; 4]; 2] = [[2.5, 8.5, 6.2, 12.2], [6.2, 12.2, 13.5, 4.4]];
+    const HALF_A_LINE: f32 = 0.8;
+    let unit = size as f32 / 16.0;
+    for (x, y) in (0..size).flat_map(|y| (0..size).map(move |x| (x, y))) {
+        let (px, py) = ((x as f32 + 0.5) / unit, (y as f32 + 0.5) / unit);
+        let away = |[ax, ay, bx, by]: [f32; 4]| {
+            let (dx, dy) = (bx - ax, by - ay);
+            let along = (((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+            (px - ax - along * dx).hypot(py - ay - along * dy)
+        };
+        let near = STROKES.map(away).into_iter().fold(f32::MAX, f32::min);
+        let ink = ((HALF_A_LINE - near) * unit + 0.5).clamp(0.0, 1.0);
+        if ink > 0.0 {
+            // both are grays
+            let (a, b) = ((back & 0xFF) as f32, (FORE & 0xFF) as f32);
+            let gray = (a + (b - a) * ink).round() as u32;
+            unsafe { SetPixelV(dc, left + x, top + y, gray * 0x01_0101) };
+        }
+    }
+}
 
 /// What is typed into a field.
 fn text_of(field: H) -> String {
@@ -1178,18 +1207,24 @@ impl App {
 
     // ---- menus ----
 
-    /// Entries are (text, chosen); an empty text is a line.
-    fn menu(&self, entries: &[(&str, bool)], x: i32, y: i32) -> usize {
-        let texts: Vec<Vec<u16>> =
-            entries.iter().map(|(t, on)| utf16(&if *on { format!("{t}  •") } else { t.to_string() })).collect();
-        let items: Vec<MenuEntry> =
-            texts.iter().map(|t| MenuEntry { sign: 0xAA0D_F00D, len: t.len() as u32, text: t.as_ptr() }).collect();
+    /// Entries are (text, chosen); an empty text is a line. `ticks`: something can be chosen in it.
+    fn menu(&self, entries: &[(&str, bool)], ticks: bool, x: i32, y: i32) -> usize {
+        let texts: Vec<Vec<u16>> = entries.iter().map(|e| utf16(e.0)).collect();
+        let items: Vec<MenuEntry> = texts
+            .iter()
+            .map(|t| MenuEntry { sign: 0xAA0D_F00D, len: t.len() as u32, text: t.as_ptr(), ticks })
+            .collect();
         unsafe {
             let m = CreatePopupMenu();
             for (i, e) in items.iter().enumerate() {
                 const DRAWN_BY_US: u32 = 0x100;
-                let line = if e.len == 0 { 0x800 } else { 0 };
-                AppendMenuW(m, DRAWN_BY_US | line, i + 1, (e as *const MenuEntry).cast());
+                const CHECKED: u32 = 8;
+                let more = match (e.len, entries[i].1) {
+                    (0, _) => 0x800, // a line
+                    (_, true) => CHECKED,
+                    _ => 0,
+                };
+                AppendMenuW(m, DRAWN_BY_US | more, i + 1, (e as *const MenuEntry).cast());
             }
             let info = MenuInfo {
                 size: std::mem::size_of::<MenuInfo>() as u32,
@@ -1211,7 +1246,8 @@ impl App {
     fn measure_entry(&self, m: &mut MeasureItem) {
         let Some(f) = self.fonts.get() else { return };
         // SAFETY: `menu` keeps its entries until the menu is closed
-        let t = unsafe { (*(m.data as *const MenuEntry)).text() };
+        let e = unsafe { &*(m.data as *const MenuEntry) };
+        let t = e.text();
         if t.is_empty() {
             m.height = self.dp(9) as u32;
             return;
@@ -1222,7 +1258,8 @@ impl App {
             // Windows adds the width of a check mark by itself
             const CHECK_MARK: i32 = 71;
             let extra = GetSystemMetricsForDpi(CHECK_MARK, self.dpi.get() as u32);
-            m.width = (Pen { dc }.width(t) + 2 * self.dp(SIDE) - extra).max(0) as u32;
+            let tick = if e.ticks { self.dp(BEFORE_TICK + TICK) } else { 0 };
+            m.width = (Pen { dc }.width(t) + tick + 2 * self.dp(SIDE_OF_MENU) - extra).max(0) as u32;
             m.height = self.dp(ROW) as u32;
             DeleteDC(dc);
         }
@@ -1241,8 +1278,13 @@ impl App {
             return;
         }
         unsafe { SetBkMode(d.dc, 1) };
-        let left = r.left + self.dp(SIDE);
+        let left = r.left + self.dp(SIDE_OF_MENU);
         Pen { dc: d.dc }.runs(&[(t.to_vec(), f.name, FORE)], left, r.right - left, r.top, r.bottom);
+        if d.state & 8 != 0 {
+            let size = self.dp(TICK);
+            let x = r.right - self.dp(SIDE_OF_MENU) - size;
+            tick(d.dc, x, (r.top + r.bottom - size) / 2, size, if under_mouse { SECOND } else { BACK });
+        }
     }
 
     fn main_menu(&self, x: i32, y: i32) {
@@ -1260,6 +1302,7 @@ impl App {
                 (text::SETTINGS(), false),
                 (text::QUIT(), false),
             ],
+            true,
             x,
             y,
         );
@@ -1305,7 +1348,7 @@ impl App {
         .filter(|e| with || e.0 != text::OPEN_WITH())
         .collect();
         let names: Vec<(&str, bool)> = entries.iter().map(|e| (e.0, false)).collect();
-        let n = self.menu(&names, p.x, p.y);
+        let n = self.menu(&names, false, p.x, p.y);
         if let Some(e) = entries.get(n.wrapping_sub(1)) {
             e.1(self);
         }

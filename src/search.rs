@@ -358,7 +358,7 @@ fn atom(text: &str, quote: Option<usize>, all: bool, strict: (bool, bool)) -> Op
             return None;
         }
         Pattern::Ext(list)
-    } else if let Some(t) = text.strip_prefix("kind:") {
+    } else if let Some(t) = text.strip_prefix("type:") {
         Pattern::Ext(words::kind(t)?.iter().map(|e| e.as_bytes().to_vec()).collect())
     } else if let Some(t) = text.strip_prefix("size:") {
         let (from, to) = words::size(t)?;
@@ -1236,7 +1236,7 @@ mod tests {
                 "report\\img lib", "lib cute near:3 cat", "case:lib cat", "lib *", "lib|cat photo|ext:pdf",
                 "ext:jpg", "ext:txt;json;rs;Pdf", "ext:x", "ext:longerthaneight;jpg", "ext:jpég;jpg", "*cat*", "*e", "**a**", "*?*",
                 "empty:", "!empty:", "empty: folder:", "lib empty:", "empty:|cat",
-                "*CAFÉ*", "*", "**", "!*cat*", "kind:picture", "!kind:document", "kind:music report",
+                "*CAFÉ*", "*", "**", "!*cat*", "type:picture", "!type:document", "type:music report",
             ] {
                 for anywhere in [false, true] {
                     let q = Query { anywhere, ..Query::parse(text) };
@@ -1297,7 +1297,7 @@ mod tests {
         assert!(yes("case: Cat Dog", "Cat Dog") && !yes("case: Cat Dog", "Cat dog") && !yes("Cat case:", "cat"));
         assert!(yes("case: Cat near:1 Dog", "Cat Dog") && !yes("case: Cat near:1 Dog", "Cat x Dog"));
         assert!(!yes("case: Cat near:1 Dog", "cat Dog") && yes("case: size:5mb ext:JPG", "x.jpg"));
-        assert!(yes("kind:pictures", "x.JPG") && !yes("kind:music", "x.jpg"));
+        assert!(yes("type:pictures", "x.JPG") && !yes("type:music", "x.jpg"));
     }
 
     /// Short names, capitals, letters outside ASCII, and signs that look like a dot or a letter with one bit more.
@@ -1322,9 +1322,9 @@ mod tests {
         assert!(!yes("lisbon", photo) && !yes("case:Lisbon", photo) && yes("lisbon", "C:\\Lisbon trip"));
         assert!(yes("lisbon img", photo) && yes("img lisbon", photo) && yes("lisbon *.jpg", photo));
         // choosing a kind never brings more
-        assert!(!yes("lisbon kind:picture", photo) && !yes("lisbon ext:jpg", photo) && !yes("lisbon file:", photo));
+        assert!(!yes("lisbon type:picture", photo) && !yes("lisbon ext:jpg", photo) && !yes("lisbon file:", photo));
         // a backslash, or a drive, says where to look
-        assert!(yes("trip\\", photo) && yes("trip\\ kind:picture", photo) && yes("c:", photo) && yes("c: img", photo));
+        assert!(yes("trip\\", photo) && yes("trip\\ type:picture", photo) && yes("c:", photo) && yes("c: img", photo));
         assert!(yes("trip\\img", photo) && yes("trip\\ img", photo) && !yes("c: lisbon", photo));
         assert!(yes("lisbon|ext:jpg", photo) && yes("!paris", photo) && !yes("lisbon !paris", photo));
         // a search in files looks in the folder

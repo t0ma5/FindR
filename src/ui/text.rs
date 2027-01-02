@@ -180,8 +180,8 @@ pub mod filters {
     use super::*;
 
     words! {
-        KIND = "Kind", "Tipo";
-        ANY_KIND = "Any kind", "Cualquier tipo";
+        TYPE = "Type", "Tipo";
+        ANY_TYPE = "Any type", "Cualquier tipo";
         FOLDERS = "Folders", "Carpetas";
         DOCUMENTS = "Documents", "Documentos";
         PICTURES = "Pictures", "Imágenes";
@@ -189,6 +189,8 @@ pub mod filters {
         VIDEOS = "Videos", "Vídeos";
         ARCHIVES = "Archives", "Comprimidos";
         PROGRAMS = "Programs", "Programas";
+        COPIES = "Files with copies", "Archivos con copias";
+        EMPTY = "Empty files & folders", "Archivos y carpetas vacíos";
         DATE = "Date", "Fecha";
         ANY_DATE = "Any date", "Cualquier fecha";
         TODAY = "Today", "Hoy";
@@ -198,7 +200,6 @@ pub mod filters {
         YEAR = "Last 365 days", "Últimos 365 días";
         SIZE = "Size", "Tamaño";
         ANY_SIZE = "Any size", "Cualquier tamaño";
-        EMPTY = "Empty files and folders", "Archivos y carpetas vacíos";
         UNDER_1_MB = "Under 1 MB", "Menos de 1 MB";
         OVER_10_MB = "Over 10 MB", "Más de 10 MB";
         OVER_100_MB = "Over 100 MB", "Más de 100 MB";
@@ -207,7 +208,7 @@ pub mod filters {
         CAPITALS = "Capital letters", "Mayúsculas";
         ACCENTS = "Accents", "Acentos";
         NEAR = "Words close together", "Palabras cercanas";
-        COPIES = "Only files with copies", "Solo archivos con copias";
+
     }
 }
 

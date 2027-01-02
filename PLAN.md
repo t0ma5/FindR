@@ -177,7 +177,7 @@ network indexes, run history. ReFS and FAT volumes are not found by themselves, 
 `two words` both · `a|b` either · `!word` not · `"exact words"` · `*.pdf` · `ext:jpg;png` · `file:` `folder:` `empty:` `copies:` ·
 `a\b` across folders · `size:>100mb` · `dm:today` `dm:>2026-01-01` · `cute near:6 cat` at most 6 words apart
 
-Nobody has to know these: the menus Kind, Date, Size and Match write them into the search field. Regular expressions later,
+Nobody has to know these: the menus Type, Date, Size and Match write them into the search field. Regular expressions later,
 if missed.
 
 **Loose matching**, always on: `cafe` finds `cafés`, and `"cute cat"` finds `cute-cat.jpg` and `cute_cat.png`. Without quotes
@@ -309,6 +309,10 @@ program and run with full rights. Setup is the one for daily use.
    - **`empty:`** About 4 ms for 1.2 million names. The service marks links (reparse points), because a link to a folder looks
      like a folder without contents. An older service doesn't tell, so app and service have to be updated together,
      which the setup does.
+   - **Menu Type.** It was called Kind. Windows says "Type" in Explorer. `copies:` and `empty:` are at its end, below a line,
+     because nobody looked for them under Match and Size; each goes together with a type. What is chosen has a tick in place
+     of a small dot. `kind:` is gone, without a second name for it. Thought about and left out: hints for words like
+     "duplicates" while typing (people type names, not wishes), and ready searches in the empty window (always in the way).
    - **Typos.** Only when nothing was found and nothing was typed for 300 ms. Words of the names with one wrong letter, or two
      from 8 letters on, the closest and most common first, and only if they find something. 12 to 47 ms.
 

@@ -138,7 +138,7 @@ fn year(text: &str) -> Option<Range> {
     })
 }
 
-/// Endings of one kind of file, for `kind:picture`. Also with an "s" at the end.
+/// Endings of one kind of file, for `type:picture`. Also with an "s" at the end.
 pub fn kind(name: &str) -> Option<&'static [&'static str]> {
     Some(match name.to_lowercase().trim_end_matches('s') {
         "document" => &[
@@ -159,7 +159,27 @@ pub fn kind(name: &str) -> Option<&'static [&'static str]> {
 // ---- changing what is typed, for the menus ----
 
 /// How words match: written in front of everything they count for all words.
-pub const MATCH: [&str; 4] = ["case:", "accents:", "near:", "copies:"];
+pub const MATCH: [&str; 3] = ["case:", "accents:", "near:"];
+
+/// One of these at a time, and one of `EXTRA` beside it.
+pub const TYPE: [&str; 4] = ["type:", "ext:", "file:", "folder:"];
+pub const EXTRA: [&str; 2] = ["copies:", "empty:"];
+
+/// A word of the menu Type was chosen: an empty one for any type, and one of `EXTRA` again to take it away.
+/// What can't be found together, like folders with copies, doesn't stay together.
+pub fn choose_type(text: &str, word: &str) -> String {
+    if EXTRA.contains(&word) {
+        if has_word(text, word) {
+            return replace(text, &[word], "");
+        }
+        let folders = (word == "copies:").then_some("folder:");
+        let gone: Vec<&str> = EXTRA.into_iter().chain(folders).collect();
+        return replace(text, &gone, word);
+    }
+    let copies = (word == "folder:").then_some("copies:");
+    let gone: Vec<&str> = TYPE.into_iter().chain(copies).collect();
+    replace(text, &gone, word)
+}
 
 /// The words, where quotes hold some together.
 fn split(text: &str) -> Vec<&str> {
@@ -373,7 +393,13 @@ mod tests {
     #[test]
     fn menus_change_the_words() {
         assert_eq!(replace("cat dm:today \"a dm: b\"", &["dm:"], "dm:week"), "cat \"a dm: b\" dm:week ");
-        assert_eq!(replace("cat ext:jpg", &["kind:", "ext:"], ""), "cat ");
+        assert_eq!(choose_type("cat ext:jpg", ""), "cat ");
+        assert_eq!(choose_type("cat type:music copies:", "type:picture"), "cat copies: type:picture ");
+        assert_eq!(choose_type("cat type:music", "copies:"), "cat type:music copies: ");
+        assert_eq!(choose_type("cat type:music copies:", "copies:"), "cat type:music ");
+        assert_eq!(choose_type("folder: cat empty:", "copies:"), "cat copies: ");
+        assert_eq!(choose_type("cat copies:", "folder:"), "cat folder: ");
+        assert_eq!(choose_type("cat empty:", "folder:"), "cat empty: folder: ");
         assert_eq!(replace("", &["size:"], "size:0"), "size:0 ");
         assert!(has("!dm:2026 x", &["dm:"]) && !has("\"dm: x\"", &["dm:"]) && has_word("case: Anna", "case:"));
         assert_eq!(without("case: Anna", "case:"), "Anna");

@@ -75,7 +75,7 @@ To update, start the newer file: it offers to take the place of the old one. To 
 
 1. Press Ctrl+Space and type a part of the name.
 2. Move with the arrow keys and press Enter to open the file. The window closes by itself.
-3. Narrow it down with the menus **Kind**, **Date**, **Size** and **Match**. They write [search words](#search-words) into the field, so you can see and change them.
+3. Narrow it down with the menus **Type**, **Date**, **Size** and **Match**. They write [search words](#search-words) into the field, so you can see and change them.
 4. Right-click a file for more: open it with another program, rename it, delete it, see its properties. Or drag it into an e-mail, a folder or another program. Dragging copies, it never moves.
 
 ### Keys
@@ -85,7 +85,7 @@ To update, start the newer file: it offers to take the place of the old one. To 
 | Ctrl+Space | Show the window |
 | Down, Up, Page up, Page down | Move in the list without leaving the search field |
 | Ctrl+1, Ctrl+2 | Switch "Inside documents" and "Inside archives" |
-| Ctrl+3 to Ctrl+6 | Open the menus Kind, Date, Size and Match |
+| Ctrl+3 to Ctrl+6 | Open the menus Type, Date, Size and Match |
 | Tab | Go to the next field or the list. In the list, Shift and Ctrl select several |
 | Enter | Open. When nothing was found: search for the word that FindR suggests |
 | Ctrl+Enter | Show in folder |
@@ -100,7 +100,7 @@ To update, start the newer file: it offers to take the place of the old one. To 
 
 ## Search words
 
-Nobody has to remember these. The menus Kind, Date, Size and Match, below the search field, write the common ones for you.
+Nobody has to remember these. The menus Type, Date, Size and Match, below the search field, write the common ones for you.
 
 | Type | Finds |
 |---|---|
@@ -118,7 +118,7 @@ Nobody has to remember these. The menus Kind, Date, Size and Match, below the se
 | `copies:` | Files that are there more than once, see [below](#copies) |
 | `dm:today` `dm:week` `dm:2026-03` `dm:>2026-01-15` | By date modified. Also `yesterday`, `month` and `year`, for the last 30 and 365 days |
 | `cute near:3 cat` | Both words, at most 3 words apart |
-| `kind:picture` | Also `document`, `music`, `video`, `archive` and `program` |
+| `type:picture` | Also `document`, `music`, `video`, `archive` and `program`. In version 0.1.0 it is `kind:picture` |
 | `case:Anna` | Capital letters count. `case:` alone counts for all words |
 | `accents:café` | Accents count. `accents:` alone counts for all words |
 
@@ -132,7 +132,7 @@ With several words, one must be in the name itself, and the others may be in the
 
 ### Copies
 
-`copies:` shows files with the same content next to each other, as "1 of 3", "2 of 3" and so on, whatever they are called. It looks among the files that the other words find: `copies: kind:picture` for pictures, `copies: photos\` for everything in the folder `Photos`. It is also in the menu **Match**.
+`copies:` shows files with the same content next to each other, as "1 of 3", "2 of 3" and so on, whatever they are called. It looks among the files that the other words find: `copies: type:picture` for pictures, `copies: photos\` for everything in the folder `Photos`. It is also in the menu **Type**, as "Files with copies".
 
 Files of the same size are compared, first how they begin and then all of it, with a fingerprint (SHA-256) of their content. So files have to be read, which takes a while and can be cancelled. 90,000 pictures took 14 seconds on the laptop from the tests above. The largest files are read first. Click on "Size" to see them at the top.
 
@@ -181,7 +181,7 @@ Open the menu (the three dots) and choose "Settings". The lists there are empty 
 - **More places.** Folders or whole drives on USB, network and encrypted drives. FindR reads them once and then watches them for changes. When a drive goes away, its names are dropped, and when it comes back, it is read again. Some drives don't tell when files change: for those, "Read them again every night" reads all added folders again at 3:00. This switch shows up once a folder is added.
 - **File lists.** FindR's own `.findr` lists, and `.efu` lists from Everything, for drives that are not connected. What they hold is marked "Offline" and can't be renamed or deleted. FindR reads a list again when its file changes.
 - **Export and import settings.** A copy as a text file, to keep or for another PC. Importing takes the place of all settings, and can be undone right after. The copy holds the paths of the folders and lists you added, but not the files you opened.
-- **Language.** There is no setting for it. FindR speaks Spanish when Windows does, and English otherwise. The search words, like `kind:picture`, are the same in both.
+- **Language.** There is no setting for it. FindR speaks Spanish when Windows does, and English otherwise. The search words, like `type:picture`, are the same in both.
 - **Open settings file.** All of this is in one small text file, which can also be changed by hand. Changes made there count when this page is opened again.
 - **About.** The version, and links to the latest release and the source code.
 

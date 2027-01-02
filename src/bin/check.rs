@@ -73,7 +73,7 @@ fn read() {
         println!("first time in order of {sort:?}: {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
     }
     s.find(&Query::parse("a"), Sort::Date);
-    for text in ["a", "e", "re", "report", "c:", "config json", "cafe", "\"read me\"", "*.pdf", "*e*", "ext:jpg;png", "kind:picture",
+    for text in ["a", "e", "re", "report", "c:", "config json", "cafe", "\"read me\"", "*.pdf", "*e*", "ext:jpg;png", "type:picture",
         "empty:", "windows system", "!e txt", "users\\d", "zzzqqqxxx", "a b c d e", "read me", "read near:3 me", "config near:3 json", "e near:3 a"]
     {
         let q = Query::parse(text);
@@ -101,7 +101,7 @@ fn read() {
         let n = s.suggest(text, Sort::Date).len();
         println!("{text:20} {n:>8} words that are like it {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
     }
-    for text in ["copies:", "copies: kind:picture"] {
+    for text in ["copies:", "copies: type:picture"] {
         let rows = s.find(&Query::parse(text), Sort::Date);
         let t = Instant::now();
         let c = Copies::new(&s, &rows);

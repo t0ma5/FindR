@@ -325,6 +325,7 @@ extern "system" {
     pub fn SetTextColor(dc: H, c: u32) -> u32;
     pub fn SetBkColor(dc: H, c: u32) -> u32;
     pub fn SetBkMode(dc: H, m: i32) -> i32;
+    pub fn SetPixelV(dc: H, x: i32, y: i32, c: u32) -> i32;
     pub fn SetTextCharacterExtra(dc: H, n: i32) -> i32;
     pub fn TextOutW(dc: H, x: i32, y: i32, s: *const u16, n: i32) -> i32;
     pub fn GetTextExtentPoint32W(dc: H, s: *const u16, n: i32, out: *mut Point) -> i32;

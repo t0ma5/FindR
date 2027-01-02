@@ -1,8 +1,8 @@
-//! The menus Kind, Date, Size and Match. They only write search words into the field, so what is chosen is always seen
+//! The menus Type, Date, Size and Match. They only write search words into the field, so what is chosen is always seen
 //! there, and can be changed or deleted like any other word.
 
 use super::*;
-use findr_core::words::{self, MATCH};
+use findr_core::words::{self, EXTRA, MATCH, TYPE};
 
 /// What a menu offers: the text, and the word it writes. An empty word takes the filter away.
 type Choices = &'static [(Name, &'static str)];
@@ -12,16 +12,20 @@ type Name = fn() -> &'static str;
 
 pub const MENUS: [(Name, Choices); 3] = [
     (
-        text::filters::KIND,
+        text::filters::TYPE,
         &[
-            (text::filters::ANY_KIND, ""),
+            (text::filters::ANY_TYPE, ""),
             (text::filters::FOLDERS, "folder:"),
-            (text::filters::DOCUMENTS, "kind:document"),
-            (text::filters::PICTURES, "kind:picture"),
-            (text::filters::MUSIC, "kind:music"),
-            (text::filters::VIDEOS, "kind:video"),
-            (text::filters::ARCHIVES, "kind:archive"),
-            (text::filters::PROGRAMS, "kind:program"),
+            (text::filters::DOCUMENTS, "type:document"),
+            (text::filters::PICTURES, "type:picture"),
+            (text::filters::MUSIC, "type:music"),
+            (text::filters::VIDEOS, "type:video"),
+            (text::filters::ARCHIVES, "type:archive"),
+            (text::filters::PROGRAMS, "type:program"),
+            // a line: these two can be chosen beside a type
+            (|| "", ""),
+            (text::filters::COPIES, EXTRA[0]),
+            (text::filters::EMPTY, EXTRA[1]),
         ],
     ),
     (
@@ -39,7 +43,7 @@ pub const MENUS: [(Name, Choices); 3] = [
         text::filters::SIZE,
         &[
             (text::filters::ANY_SIZE, ""),
-            (text::filters::EMPTY, "empty:"),
+
             (text::filters::UNDER_1_MB, "size:<1mb"),
             (text::filters::OVER_10_MB, "size:>10mb"),
             (text::filters::OVER_100_MB, "size:>100mb"),
@@ -49,7 +53,7 @@ pub const MENUS: [(Name, Choices); 3] = [
 ];
 
 /// The words that each menu stands for, also when they were typed by hand.
-const BEGINNINGS: [&[&str]; 3] = [&["kind:", "ext:", "file:", "folder:"], &["dm:"], &["size:", "empty:"]];
+const BEGINNINGS: [&[&str]; 3] = [&TYPE, &["dm:"], &["size:"]];
 
 impl App {
     pub fn paint_filters(&self, pen: &Pen, f: &Fonts, r: Rect, top: i32, bottom: i32) {
@@ -60,7 +64,7 @@ impl App {
         // from the right, so that they end where the columns end
         for k in (0..4).rev() {
             let (name, on) = match MENUS.get(k) {
-                Some(m) => (m.0(), words::has(&typed, BEGINNINGS[k])),
+                Some(m) => (m.0(), words::has(&typed, BEGINNINGS[k]) || k == 0 && words::has(&typed, &EXTRA)),
                 None => (text::filters::MATCH(), words::has(&typed, &MATCH)),
             };
             let w = pen.label_width(name, f.button, dp(1));
@@ -88,17 +92,17 @@ impl App {
                 let any = words::has(&typed, BEGINNINGS[k]);
                 let on = |w: &str| if w.is_empty() { !any } else { words::has_word(&typed, w) };
                 let entries: Vec<(&str, bool)> = choices.iter().map(|c| (c.0(), on(c.1))).collect();
-                let n = self.menu(&entries, p.x, p.y);
+                let n = self.menu(&entries, true, p.x, p.y);
                 let Some(c) = n.checked_sub(1).and_then(|n| choices.get(n)) else { return self.focus() };
-                words::replace(&typed, BEGINNINGS[k], c.1)
+                if k == 0 { words::choose_type(&typed, c.1) } else { words::replace(&typed, BEGINNINGS[k], c.1) }
             }
             None => {
                 // the text, and its place in `MATCH`
-                let all: [(Name, usize); 4] = [
+                let all: [(Name, usize); 3] = [
                     (text::filters::CAPITALS, 0),
                     (text::filters::ACCENTS, 1),
                     (text::filters::NEAR, NEAR),
-                    (text::filters::COPIES, 3),
+
                 ];
                 const NEAR: usize = 2;
                 let near = words::has(&typed, &MATCH[NEAR..=NEAR]);
@@ -106,7 +110,7 @@ impl App {
                 let shown: Vec<(Name, usize)> =
                     all.into_iter().filter(|e| e.1 != NEAR || near || words::can_be_near(&typed)).collect();
                 let entries: Vec<(&str, bool)> = shown.iter().map(|e| (e.0(), on(e.1))).collect();
-                let n = self.menu(&entries, p.x, p.y);
+                let n = self.menu(&entries, true, p.x, p.y);
                 let Some(&(_, k)) = n.checked_sub(1).and_then(|n| shown.get(n)) else { return self.focus() };
                 match (k, on(k)) {
                     (NEAR, true) => words::replace(&typed, &MATCH[NEAR..=NEAR], ""),
