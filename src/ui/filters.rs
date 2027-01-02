@@ -39,7 +39,7 @@ pub const MENUS: [(Name, Choices); 3] = [
         text::filters::SIZE,
         &[
             (text::filters::ANY_SIZE, ""),
-            (text::filters::EMPTY, "size:0"),
+            (text::filters::EMPTY, "empty:"),
             (text::filters::UNDER_1_MB, "size:<1mb"),
             (text::filters::OVER_10_MB, "size:>10mb"),
             (text::filters::OVER_100_MB, "size:>100mb"),
@@ -49,7 +49,7 @@ pub const MENUS: [(Name, Choices); 3] = [
 ];
 
 /// The words that each menu stands for, also when they were typed by hand.
-const BEGINNINGS: [&[&str]; 3] = [&["kind:", "ext:", "file:", "folder:"], &["dm:"], &["size:"]];
+const BEGINNINGS: [&[&str]; 3] = [&["kind:", "ext:", "file:", "folder:"], &["dm:"], &["size:", "empty:"]];
 
 impl App {
     pub fn paint_filters(&self, pen: &Pen, f: &Fonts, r: Rect, top: i32, bottom: i32) {
@@ -93,21 +93,26 @@ impl App {
                 words::replace(&typed, BEGINNINGS[k], c.1)
             }
             None => {
-                let mut entries = vec![
-                    (text::filters::CAPITALS(), words::has_word(&typed, MATCH[0])),
-                    (text::filters::ACCENTS(), words::has_word(&typed, MATCH[1])),
+                // the text, and its place in `MATCH`
+                let all: [(Name, usize); 4] = [
+                    (text::filters::CAPITALS, 0),
+                    (text::filters::ACCENTS, 1),
+                    (text::filters::NEAR, NEAR),
+                    (text::filters::COPIES, 3),
                 ];
-                let near = words::has(&typed, &MATCH[2..]);
-                if near || words::can_be_near(&typed) {
-                    entries.push((text::filters::NEAR(), near));
-                }
+                const NEAR: usize = 2;
+                let near = words::has(&typed, &MATCH[NEAR..=NEAR]);
+                let on = |k: usize| if k == NEAR { near } else { words::has_word(&typed, MATCH[k]) };
+                let shown: Vec<(Name, usize)> =
+                    all.into_iter().filter(|e| e.1 != NEAR || near || words::can_be_near(&typed)).collect();
+                let entries: Vec<(&str, bool)> = shown.iter().map(|e| (e.0(), on(e.1))).collect();
                 let n = self.menu(&entries, p.x, p.y);
-                let Some(on) = n.checked_sub(1).and_then(|n| entries.get(n)).map(|e| e.1) else { return self.focus() };
-                match (n, on) {
-                    (3, true) => words::replace(&typed, &MATCH[2..], ""),
-                    (3, false) => words::make_near(&typed),
-                    (_, true) => words::without(&typed, MATCH[n - 1]),
-                    (_, false) => format!("{} {typed}", MATCH[n - 1]),
+                let Some(&(_, k)) = n.checked_sub(1).and_then(|n| shown.get(n)) else { return self.focus() };
+                match (k, on(k)) {
+                    (NEAR, true) => words::replace(&typed, &MATCH[NEAR..=NEAR], ""),
+                    (NEAR, false) => words::make_near(&typed),
+                    (_, true) => words::without(&typed, MATCH[k]),
+                    (_, false) => format!("{} {typed}", MATCH[k]),
                 }
             }
         };

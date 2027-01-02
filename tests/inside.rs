@@ -1,5 +1,6 @@
 //! Starts the real reader process and looks inside files that are made for it.
 
+use findr_core::copies::Depth;
 use findr_core::reader::{start, Job, Link, Progress};
 use std::path::PathBuf;
 use std::process::Command;
@@ -57,7 +58,7 @@ fn finds_text_and_takes_new_jobs() {
         f.file("ä.txt", "Quiet  ZEBRA Crossing"),
     ];
     let (link, from) = reader();
-    let job = |text: &str| Job { main: "txt".into(), text: text.into(), files: files.clone() };
+    let job = |text: &str| Job { main: "txt".into(), text: text.into(), files: files.clone(), ..Default::default() };
     link.search(1, job("nothing"));
     link.search(2, job("\"quiet zebra crossing\""));
     let (hits, last) = wait(&from, 2);
@@ -73,13 +74,73 @@ fn finds_text_and_takes_new_jobs() {
 }
 
 #[test]
+fn tells_the_text_around_it() {
+    let f = Folder::new("around");
+    let files = vec![f.file("a.txt", "first line\r\nA quiet zebra\r\ncrossing"), f.file("b.txt", "zebras")];
+    let (link, from) = reader();
+    link.search(1, Job { text: "zebra".into(), files, ..Default::default() });
+    let mut all: Vec<(u32, String)> = Vec::new();
+    loop {
+        let p = from.recv_timeout(Duration::from_secs(60)).expect("no answer");
+        all.extend(p.hits.into_iter().map(|h| (h.file, h.around)));
+        if p.over {
+            break;
+        }
+    }
+    all.sort();
+    assert_eq!(all, [(0, "first line A quiet zebra crossing".to_string()), (1, "zebras".to_string())]);
+}
+
+#[test]
+fn makes_fingerprints() {
+    let f = Folder::new("prints");
+    // the same up to the last letter, and longer than what counts as the beginning
+    let long = "x".repeat(3_000_000);
+    let files = vec![
+        f.file("a.bin", &format!("{long}a")),
+        f.file("b.bin", &format!("{long}b")),
+        f.file("c.bin", &format!("{long}a")),
+        f.file("d.bin", "abc"),
+        f.0.join("e.bin").to_str().unwrap().to_string(),
+        f.0.join("gone.bin").to_str().unwrap().to_string(),
+    ];
+    std::fs::hard_link(&files[0], &files[4]).unwrap();
+    let (link, from) = reader();
+    let ask = |job: u32, depth: Depth| {
+        link.search(job, Job { prints: Some(depth), files: files.clone(), ..Default::default() });
+        let mut all: Vec<_> = (0..files.len()).map(|_| None).collect();
+        loop {
+            let p = from.recv_timeout(Duration::from_secs(60)).expect("no answer");
+            p.hits.into_iter().for_each(|h| all[h.file as usize] = h.print);
+            if p.over {
+                assert_eq!((p.done, p.problems.iter().sum::<u32>()), (files.len(), 1));
+                return all;
+            }
+        }
+    };
+    let start = ask(1, Depth::Start);
+    let digest = |p: &Option<findr_core::read::Print>| p.as_ref().unwrap().digest;
+    assert!(digest(&start[0]) == digest(&start[1]) && digest(&start[0]) != digest(&start[3]) && start[5].is_none());
+    // the second time from what was kept
+    for job in [2, 3] {
+        let all = ask(job, Depth::Whole);
+        assert!(digest(&all[0]) != digest(&all[1]) && digest(&all[0]) == digest(&all[2]));
+        let file = |k: usize| all[k].as_ref().unwrap().file;
+        assert!(file(0) == file(4) && file(0) != file(2) && file(0).1 != 0);
+        assert_eq!(all[0].as_ref().unwrap().size, 3_000_001);
+        // SHA-256 of "abc", from the standard
+        assert_eq!(digest(&all[3])[..4], [0xBA, 0x78, 0x16, 0xBF]);
+    }
+}
+
+#[test]
 fn goes_on_when_the_process_dies() {
     let f = Folder::new("dies");
     let text = "some words ".repeat(20_000);
     let files: Vec<String> =
         (0..1500).map(|i| f.file(&format!("{i}.txt"), if i % 3 == 0 { "zebra" } else { &text })).collect();
     let (link, from) = reader();
-    link.search(1, Job { main: "txt".into(), text: "zebra".into(), files });
+    link.search(1, Job { main: "txt".into(), text: "zebra".into(), files, ..Default::default() });
     let first = from.recv_timeout(Duration::from_secs(30)).unwrap();
     assert!(!first.over, "too fast to test this");
     let me = std::process::id();
@@ -108,7 +169,7 @@ fn files_of_a_folder() {
     for (i, f) in files.iter().enumerate() {
         let name = f.rsplit('\\').next().unwrap();
         let t = std::time::Instant::now();
-        link.search(i as u32 + 1, Job { main: String::new(), text: text.clone(), files: vec![f.clone()] });
+        link.search(i as u32 + 1, Job { text: text.clone(), files: vec![f.clone()], ..Default::default() });
         let (hits, last) = wait(&from, i as u32 + 1);
         println!("{name:24} {:3} hits, {:4} ms, problems {:?}", hits.len(), t.elapsed().as_millis(), last.problems);
     }

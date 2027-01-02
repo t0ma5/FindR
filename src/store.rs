@@ -4,6 +4,8 @@ use crate::index::{Bits, Index};
 use crate::places::Listing;
 use crate::pool::Pool;
 use crate::search::{search, Query};
+use crate::typo;
+use crate::words;
 use crate::wire::State;
 use std::cmp::Ordering;
 use std::sync::Mutex;
@@ -55,6 +57,13 @@ pub struct Store {
 
 fn by_name(a: &[u8], b: &[u8]) -> Ordering {
     a.iter().map(u8::to_ascii_lowercase).cmp(b.iter().map(u8::to_ascii_lowercase))
+}
+
+/// As the search sees it: small letters without accents.
+fn simple(word: &str) -> String {
+    let (mut tmp, mut out) = (Vec::new(), Vec::new());
+    crate::index::simplify(&word.encode_utf16().collect::<Vec<u16>>(), &mut tmp, &mut out);
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn first_letters(name: &[u8]) -> u64 {
@@ -425,6 +434,53 @@ impl Store {
         out
     }
 
+    /// The same search with words from the names on the drives in the place of those that are in no name. Each as the
+    /// new words alone, and as the whole text. Only such that find something, the best first.
+    pub fn suggest(&mut self, typed: &str, sort: Sort) -> Vec<(String, String)> {
+        const MOST: usize = 3;
+        let places = words::of_letters(typed, typo::SHORTEST);
+        // a whole text, and not a search: every word more costs time
+        if places.len() > 8 {
+            return Vec::new();
+        }
+        self.arrange(sort);
+        // (where, what could stand there)
+        let mut wrong: Vec<(std::ops::Range<usize>, Vec<String>)> = Vec::new();
+        for at in places {
+            let (drives, pool) = (&self.drives, &mut self.pool);
+            let q = Query::parse(&format!("\"{}\"", &typed[at.clone()]));
+            if drives.iter().any(|x| search(x, pool, &q).is_some_and(|s| s.count() > 0)) {
+                continue;
+            }
+            let like = typo::alike(drives, pool, &simple(&typed[at.clone()]), 2 * MOST);
+            if like.is_empty() || wrong.len() == MOST {
+                return Vec::new();
+            }
+            wrong.push((at, like));
+        }
+        // with several wrong words only the best for each: nobody reads through all pairs of them
+        let several = wrong.len() > 1;
+        let tries = match &wrong[..] {
+            [] => 0,
+            [one] => one.1.len(),
+            _ => 1,
+        };
+        let mut out = Vec::new();
+        for k in 0..tries {
+            let mut text = typed.to_string();
+            for (at, like) in wrong.iter().rev() {
+                text.replace_range(at.clone(), &like[k]);
+            }
+            if !self.find(&Query::parse(&text), sort).is_empty() {
+                out.push((if several { text.trim().to_string() } else { wrong[0].1[k].clone() }, text));
+            }
+            if out.len() == MOST {
+                break;
+            }
+        }
+        out
+    }
+
     /// This path is still at this place.
     pub fn is_at(&self, id: Id, path: &str) -> bool {
         let Some(x) = self.drives.get(id.drive()) else { return false };
@@ -548,6 +604,23 @@ mod tests {
         assert_eq!(merge_in(&[2, 1], keyed(&[]), true, against), [2, 1]);
     }
 
+    #[test]
+    fn suggests_what_finds_something() {
+        let names = ["Receipt 2026.pdf", "recipe.txt", "recipes", "holiday photo.jpg", "holiday.txt"];
+        let items: Vec<_> = names.iter().enumerate().map(|(k, n)| (30 + k as u32, 5, n.to_string(), false)).collect();
+        let mut s = Store::new();
+        s.put("C:", vec![Index::build(fake::volume(&items), "C:", &[])]);
+        let mut show = |t: &str| s.suggest(t, Sort::Name).into_iter().map(|p| format!("{} > {}", p.0, p.1)).collect::<Vec<_>>();
+        assert_eq!(show("recipt"), ["receipt > receipt", "recipe > recipe"]);
+        // only the one that fits the rest
+        assert_eq!(show("Recipt 2026 ext:pdf"), ["receipt > receipt 2026 ext:pdf"]);
+        assert_eq!(show("holyday \"fotos\" recipe"), [""; 0]);
+        assert_eq!(show("holyday !x poto "), ["holiday !x photo > holiday !x photo "]);
+        // all words are there, only not together; or nothing is like it
+        assert_eq!(show("recipe holiday"), [""; 0]);
+        assert_eq!(show("xylophone"), [""; 0]);
+    }
+
     fn small() -> Store {
         let it = |rec: u32, parent: u32, name: &str, dir: bool| (rec, parent, name.to_string(), dir);
         let items = [
@@ -643,7 +716,7 @@ mod tests {
             assert!(id.is_none_or(|id| s.is_at(id, p)));
         }
         // saved anew: another record takes the place of the old one, and a new file comes
-        let state = |rec: u32, name: &str| State { rec, dir: false, size: 1, mtime: 1, names: vec![(31, name.as_bytes().to_vec())] };
+        let state = |rec: u32, name: &str| State { rec, dir: false, closed: false, size: 1, mtime: 1, names: vec![(31, name.as_bytes().to_vec())] };
         let old = found[0].unwrap();
         let mut new = s.apply("C:", &[State { rec: 32, ..Default::default() }]);
         new.extend(s.apply("C:", &[state(50, "c.txt"), state(51, "new.txt")]));
@@ -676,7 +749,7 @@ mod tests {
                 let states: Vec<State> = (0..300)
                     .map(|k| State {
                         rec: 24 + r.below(9000) as u32,
-                        dir: false,
+                        dir: false, closed: false,
                         size: r.next() >> 30,
                         mtime: r.next() as u32,
                         names: if k % 3 == 0 { vec![] } else { vec![(5, fake::name(&mut r, false).into_bytes())] },
@@ -713,16 +786,16 @@ mod tests {
                     let f = 200 + r.below(2100) as u32;
                     let size = if r.below(8) == 0 { 5_000_000_000 } else { r.below(1_000_000) as u64 };
                     let names = if r.below(5) == 0 { vec![] } else { vec![(24 + r.below(100) as u32, format!("f{f}").into_bytes())] };
-                    State { rec: f, dir: false, size, mtime: 1, names }
+                    State { rec: f, dir: false, closed: false, size, mtime: 1, names }
                 })
                 .collect();
             // a new folder with a file in it, or a folder that moves
             match r.below(4) {
                 0 => {
-                    states.push(State { rec: 3000 + round, dir: true, size: 0, mtime: 1, names: vec![(24 + r.below(100) as u32, b"new".to_vec())] });
-                    states.push(State { rec: 4000 + round, dir: false, size: 77, mtime: 1, names: vec![(3000 + round, b"in it".to_vec())] });
+                    states.push(State { rec: 3000 + round, dir: true, closed: false, size: 0, mtime: 1, names: vec![(24 + r.below(100) as u32, b"new".to_vec())] });
+                    states.push(State { rec: 4000 + round, dir: false, closed: false, size: 77, mtime: 1, names: vec![(3000 + round, b"in it".to_vec())] });
                 }
-                1 => states.push(State { rec: 25 + r.below(99) as u32, dir: true, size: 0, mtime: 1, names: vec![(24, format!("m{round}").into_bytes())] }),
+                1 => states.push(State { rec: 25 + r.below(99) as u32, dir: true, closed: false, size: 0, mtime: 1, names: vec![(24, format!("m{round}").into_bytes())] }),
                 _ => {}
             }
             s.apply("C:", &states);
@@ -754,7 +827,7 @@ mod tests {
                 assert!(o == Ordering::Less || same_folder(s, w), "{what}: {} | {}", String::from_utf8_lossy(&a), String::from_utf8_lossy(&b));
             }
         };
-        let one = |rec: u32, parent: u32, name: &str, dir: bool| State { rec, dir, size: 1, mtime: 1, names: vec![(parent, name.into())] };
+        let one = |rec: u32, parent: u32, name: &str, dir: bool| State { rec, dir, closed: false, size: 1, mtime: 1, names: vec![(parent, name.into())] };
         let gone = |rec: u32| State { rec, ..Default::default() };
         sorted(&mut s, "at first");
         s.apply("C:", &[one(9000, 5, "Mmm new", true), one(9001, 9000, "inner", true), one(9002, 9001, "a.txt", false), one(9003, 9000, "b.txt", false)]);

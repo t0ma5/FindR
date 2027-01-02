@@ -29,6 +29,11 @@ pub struct Inside {
     /// letter that is typed needs them again.
     all_archives: RefCell<Option<((Sort, bool), Vec<Id>)>>,
     state: Cell<State>,
+    /// What is looked for in the files, to show it in the text around it, and that text for each row.
+    words: RefCell<Query>,
+    around: RefCell<HashMap<Id, String>>,
+    /// The rows have a second line for it.
+    pub tall: Cell<bool>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -38,6 +43,8 @@ struct State {
     total: usize,
     problems: [u32; PROBLEMS],
     full: bool,
+    /// `copies:` together with something that it doesn't go with.
+    alone: bool,
 }
 
 impl Inside {
@@ -59,12 +66,24 @@ impl Inside {
             keys: RefCell::default(),
             all_archives: RefCell::default(),
             state: Cell::default(),
+            words: RefCell::default(),
+            around: RefCell::default(),
+            tall: Cell::new(false),
         }
     }
 
     /// Whether files have to be opened for this.
     pub fn on(&self, q: &Query) -> bool {
-        !q.is_empty() && (self.archives.get() || !q.meta.is_empty() || self.text().is_some())
+        !q.is_empty() && (q.copies || self.archives.get() || !q.meta.is_empty() || self.text().is_some())
+    }
+
+    /// The text around what was found in this file. Empty when there is none.
+    pub fn around(&self, id: Id) -> String {
+        self.around.borrow().get(&id).cloned().unwrap_or_default()
+    }
+
+    pub fn show_state(&self, runs: bool, done: usize, total: usize, problems: [u32; PROBLEMS]) {
+        self.state.set(State { runs, done, total, problems, ..Default::default() });
     }
 
     pub fn runs(&self) -> bool {
@@ -158,7 +177,12 @@ impl App {
         let top = r.bottom - dp(STATUS);
         self.inside.cancel.set(Rect::default());
         let s = self.inside.state.get();
-        let t = if s.runs {
+        let t = if s.alone {
+            text::COPIES_ALONE().to_string()
+        } else if s.runs && s.total == 0 {
+            // it begins in a moment
+            String::new()
+        } else if s.runs {
             text::progress(s.done, s.total)
         } else if s.full {
             text::too_many(self.rows.borrow().len())
@@ -192,14 +216,34 @@ impl App {
         i.keys.borrow_mut().clear();
         i.next.borrow_mut().take();
         i.state.set(State::default());
-        if !i.on(q) {
+        i.around.borrow_mut().clear();
+        self.forget_copies();
+        let text = i.text();
+        *i.words.borrow_mut() = text.as_ref().map(|t| Query::parse_text(t)).unwrap_or_default();
+        let alone = q.copies && (text.is_some() || i.archives.get() || !q.meta.is_empty());
+        let tall = text.is_some() && !q.is_empty() && !alone;
+        if i.tall.replace(tall) != tall {
+            // the old rows would be drawn in the new height for a moment
+            self.rows.borrow_mut().clear();
+            unsafe { SendMessageW(self.list.get(), 0x102F, 0, 0) };
+            self.measure_rows();
+        }
+        if alone || !i.on(q) {
             if let Some(l) = i.link.borrow().as_ref() {
                 l.cancel();
             }
             i.merged.borrow_mut().clear();
-            return rows;
+            i.state.set(State { alone, ..Default::default() });
+            return if alone { Vec::new() } else { rows };
         }
-        let text = i.text();
+        const A_MOMENT: u32 = 250;
+        if q.copies {
+            self.prepare_copies(rows);
+            i.merged.borrow_mut().clear();
+            i.state.set(State { runs: true, ..Default::default() });
+            unsafe { SetTimer(self.window.get(), TIMER_INSIDE, A_MOMENT, null()) };
+            return Vec::new();
+        }
         let (in_text, in_meta) = (text.is_some(), !q.meta.is_empty());
         let mut send: Vec<Id> = Vec::new();
         {
@@ -236,9 +280,9 @@ impl App {
         let total = send.len();
         *i.sent.borrow_mut() = send;
         // the paths are written when the job is sent: most jobs are typed over before that
-        *i.next.borrow_mut() = Some(Job { main: self.typed(), text: text.unwrap_or_default(), files: Vec::new() });
+        let job = Job { main: self.typed(), text: text.unwrap_or_default(), ..Default::default() };
+        *i.next.borrow_mut() = Some(job);
         i.state.set(State { runs: total > 0, total, ..Default::default() });
-        const A_MOMENT: u32 = 250;
         unsafe { SetTimer(self.window.get(), TIMER_INSIDE, A_MOMENT, null()) };
         // with text or metadata the names alone say nothing yet
         let rows = if in_text || in_meta { Vec::new() } else { rows };
@@ -247,6 +291,9 @@ impl App {
     }
 
     pub fn send_inside(&self) {
+        if self.start_copies() {
+            return;
+        }
         let i = &self.inside;
         let Some(mut job) = i.next.borrow_mut().take() else { return };
         {
@@ -255,6 +302,13 @@ impl App {
             let path = |id: &Id| String::from_utf8_lossy(&store.path(*id)).into_owned();
             job.files = i.sent.borrow().iter().map(path).collect();
         }
+        self.send_job(job);
+    }
+
+    /// Takes the place of the job before.
+    pub fn send_job(&self, job: Job) {
+        let i = &self.inside;
+        i.job.set(i.job.get().wrapping_add(1) & 0xFFFF_FFF);
         let mut link = i.link.borrow_mut();
         if link.is_none() {
             let Ok(exe) = std::env::current_exe() else { return };
@@ -272,22 +326,31 @@ impl App {
         if self.busy() {
             return; // asked for again when that is over
         }
+        let news: Vec<Progress> =
+            std::mem::take(&mut *i.answers.lock().unwrap()).into_iter().filter(|p| p.job == i.job.get()).collect();
+        if self.take_prints(&news) {
+            return;
+        }
         let mut any = false;
         let mut new: Vec<(Key, Id)> = Vec::new();
         let (sort, down) = self.sort.get();
-        for p in std::mem::take(&mut *i.answers.lock().unwrap()) {
-            if p.job != i.job.get() {
-                continue;
-            }
+        for p in news {
             any = true;
             let sent = i.sent.borrow();
             let store = self.store.borrow();
             let mut entries = i.entries.borrow_mut();
             let mut keys = i.keys.borrow_mut();
+            let mut around = i.around.borrow_mut();
+            let mut note = |id: Id, text: String| {
+                if !text.is_empty() {
+                    around.insert(id, text);
+                }
+            };
             for h in p.hits {
                 let Some(&id) = sent.get(h.file as usize) else { continue };
                 let Some(e) = h.entry else {
                     new.push((store.key(id, sort), id));
+                    note(id, h.around);
                     continue;
                 };
                 // its folder is the archive, and the folders in the archive
@@ -304,9 +367,11 @@ impl App {
                 let key = || Key::new(sort, id.drive(), &folder, name, e.size, e.mtime);
                 keys.push(key());
                 new.push((key(), Id::in_archive(entries.len())));
+                note(Id::in_archive(entries.len()), h.around);
                 entries.push((id, e));
             }
-            i.state.set(State { runs: !p.over, done: p.done, total: p.total, problems: p.problems, full: p.full });
+            let (done, total, problems, full) = (p.done, p.total, p.problems, p.full);
+            i.state.set(State { runs: !p.over, done, total, problems, full, alone: false });
         }
         if !new.is_empty() {
             // only what is new looks for its place: the rest is in order already
@@ -333,12 +398,12 @@ impl App {
     /// The rows again, without what is gone.
     pub fn show_found(&self) {
         let i = &self.inside;
+        if self.query.borrow().copies {
+            self.show_copies();
+            return;
+        }
         // nobody has moved yet: then the first row stays the chosen one, whatever comes in above it
-        let list = self.list.get();
-        let (count, chosen, top) = unsafe {
-            (SendMessageW(list, 0x1032, 0, 0), SendMessageW(list, 0x100C, usize::MAX, 2), SendMessageW(list, 0x1027, 0, 0))
-        };
-        let first = self.rows.borrow().is_empty() || count == 1 && chosen == 0 && top == 0;
+        let first = self.nobody_moved();
         let rows: Vec<Id> = {
             let store = self.store.borrow();
             let there = |id: &Id| {
@@ -361,8 +426,9 @@ impl App {
     pub fn cancel_inside(&self) {
         let i = &self.inside;
         unsafe { KillTimer(self.window.get(), TIMER_INSIDE) };
+        self.stop_copies();
         i.next.borrow_mut().take();
-        i.job.set(i.job.get() + 1);
+        i.job.set(i.job.get().wrapping_add(1) & 0xFFFF_FFF);
         if let Some(l) = i.link.borrow().as_ref() {
             l.cancel();
         }
@@ -383,12 +449,22 @@ impl App {
         }
         *i.entries.borrow_mut() = Vec::new();
         *i.keys.borrow_mut() = Vec::new();
+        *i.around.borrow_mut() = HashMap::new();
+        self.forget_copies();
         self.forget_archives();
         unsafe { SetWindowTextW(i.field.get(), wide("").as_ptr()) };
         self.layout();
     }
 
     // ---- rows ----
+
+    /// The second line of a row: the text around what was found.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_around(&self, pen: &Pen, f: &Fonts, id: Id, left: i32, wide: i32, top: i32, bottom: i32) {
+        let t = self.inside.around(id);
+        let runs = split(&t, &self.inside.words.borrow(), [f.note, f.note_bold], [QUIET, FORE]);
+        pen.runs(&runs, left, wide, top, bottom);
+    }
 
     /// The file itself, or the archive it lies in.
     pub fn outside(&self, id: Id) -> Id {

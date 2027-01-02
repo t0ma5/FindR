@@ -8,6 +8,8 @@ use std::sync::Mutex;
 
 pub const DIR: u8 = 1;
 pub const LIVE: u8 = 2;
+/// Not empty, although nothing is known to be in it: a link to somewhere else, or a folder that can't be read.
+pub const CLOSED: u8 = 4;
 pub const ROOT: u32 = 5;
 pub const NONE: u32 = u32::MAX;
 
@@ -152,10 +154,19 @@ fn parse_record(rec: &mut [u8], number: u32, raw: bool, out: &mut Piece) {
     }
     let mut mtime = 0u32;
     let mut size = None;
+    let mut closed = 0;
     let whole = attributes(rec, |kind, a| {
         let far = a[8] != 0;
         match kind {
-            0x10 if !far => mtime = unix_seconds(u64_at(resident(a)?, 8)?),
+            0x10 if !far => {
+                let v = resident(a)?;
+                mtime = unix_seconds(u64_at(v, 8)?);
+                const REPARSE_POINT: u32 = 0x400;
+                if u32_at(v, 0x20)? & REPARSE_POINT != 0 {
+                    closed = CLOSED;
+                }
+            }
+            0xC0 => closed = CLOSED,
             0x30 if !far => {
                 let v = resident(a)?;
                 // 2 = a short 8.3 name that comes on top of the real one
@@ -192,7 +203,7 @@ fn parse_record(rec: &mut [u8], number: u32, raw: bool, out: &mut Piece) {
     }
     if base == 0 {
         let dir = if flags & 2 != 0 { DIR } else { 0 };
-        out.metas.push(Meta { rec: number, mtime, size: size.unwrap_or(0), flags: LIVE | dir });
+        out.metas.push(Meta { rec: number, mtime, size: size.unwrap_or(0), flags: LIVE | dir | closed });
     } else if let Some(s) = size {
         out.far_sizes.push((base, s));
     }
@@ -406,6 +417,7 @@ impl Table {
         let mut p = Piece::default();
         parse_record(rec, number, false, &mut p);
         let Some(&meta) = p.metas.first() else { return Ok(gone) }; // free, or part of another record
+        let closed = meta.flags & CLOSED != 0;
         if has_far_list(rec) {
             // Files with very many names. That list lies outside the record, and on the disk it can be old.
             let id = number as u64 | (u16_at(rec, 0x10).unwrap_or(0) as u64) << 48;
@@ -416,7 +428,8 @@ impl Table {
                     b
                 };
                 let names = links.into_iter().map(|(p, n)| (p, name(n))).collect();
-                return Ok(State { rec: number, dir: meta.flags & DIR != 0, size, mtime: unix_seconds(date), names });
+                let dir = meta.flags & DIR != 0;
+                return Ok(State { rec: number, dir, closed, size, mtime: unix_seconds(date), names });
             }
         }
         for more in self.extensions(rec, number)? {
@@ -436,6 +449,7 @@ impl Table {
         Ok(State {
             rec: number,
             dir,
+            closed,
             size: p.far_sizes.last().map_or(meta.size, |s| s.1),
             mtime: now.unwrap_or(meta.mtime),
             names: p
@@ -633,6 +647,18 @@ mod tests {
         parse_record(&mut ext, 31, true, &mut p);
         let raw = merge(64, [p].into_iter());
         assert_eq!((raw.names[0].rec, raw.size[30], raw.flags[31]), (30, 10, 0));
+    }
+
+    #[test]
+    fn links_to_elsewhere_are_closed() {
+        let mut p = Piece::default();
+        let mut link = info(9);
+        link[0x20..0x24].copy_from_slice(&0x410u32.to_le_bytes());
+        parse_record(&mut record(3, 0, &[attr(0x10, &link), attr(0x30, &name_value(5, 1, "a"))]), 30, true, &mut p);
+        parse_record(&mut record(3, 0, &[attr(0x10, &info(9)), attr(0xC0, &[0; 12])]), 31, true, &mut p);
+        parse_record(&mut record(3, 0, &[attr(0x10, &info(9))]), 32, true, &mut p);
+        let flags: Vec<u8> = p.metas.iter().map(|m| m.flags).collect();
+        assert_eq!(flags, [LIVE | DIR | CLOSED, LIVE | DIR | CLOSED, LIVE | DIR]);
     }
 
     #[test]

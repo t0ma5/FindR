@@ -100,6 +100,60 @@ pub fn open(path: &str) -> Result<File, Why> {
     Ok(std::fs::OpenOptions::new().read(true).share_mode(7).custom_flags(NO_RECALL).open(path)?)
 }
 
+#[link(name = "bcrypt", kind = "raw-dylib")]
+extern "system" {
+    fn BCryptCreateHash(kind: H, out: *mut H, place: *mut u8, n: u32, key: *const u8, k: u32, flags: u32) -> i32;
+    fn BCryptHashData(h: H, p: *const u8, n: u32, flags: u32) -> i32;
+    fn BCryptFinishHash(h: H, out: *mut u8, n: u32, flags: u32) -> i32;
+    fn BCryptDestroyHash(h: H) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetFileInformationByHandle(h: H, out: *mut [u32; 13]) -> i32;
+}
+
+/// The size of a file, and the drive and number that are its own, whatever its names.
+pub fn identity(f: &File) -> Result<(u64, (u32, u64)), Why> {
+    use std::os::windows::io::AsRawHandle;
+    let mut i = [0u32; 13];
+    if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut i) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let long = |high: u32, low: u32| (high as u64) << 32 | low as u64;
+    Ok((long(i[8], i[9]), (i[7], long(i[11], i[12]))))
+}
+
+/// The one of Windows, which uses what the processor has for it.
+pub struct Sha256(H);
+
+impl Sha256 {
+    fn check(code: i32) -> Result<(), Why> {
+        if code >= 0 { Ok(()) } else { Err(Why::Unsupported) }
+    }
+    pub fn new() -> Result<Sha256, Why> {
+        /// Stands for SHA-256, without opening anything first. Since Windows 10.
+        const SHA256: usize = 0x41;
+        let mut h = null_mut();
+        Self::check(unsafe { BCryptCreateHash(SHA256 as H, &mut h, null_mut(), 0, null(), 0, 0) })?;
+        Ok(Sha256(h))
+    }
+    pub fn add(&mut self, b: &[u8]) -> Result<(), Why> {
+        Self::check(unsafe { BCryptHashData(self.0, b.as_ptr(), b.len() as u32, 0) })
+    }
+    pub fn end(self) -> Result<[u8; 32], Why> {
+        let mut out = [0; 32];
+        Self::check(unsafe { BCryptFinishHash(self.0, out.as_mut_ptr(), 32, 0) })?;
+        Ok(out)
+    }
+}
+
+impl Drop for Sha256 {
+    fn drop(&mut self) {
+        unsafe { BCryptDestroyHash(self.0) };
+    }
+}
+
 /// Unix seconds of a Windows file time. 0 when it doesn't fit.
 pub fn unix(t: u64) -> u32 {
     (t / 10_000_000).checked_sub(11_644_473_600).and_then(|s| u32::try_from(s).ok()).unwrap_or(0)

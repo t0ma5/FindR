@@ -16,8 +16,8 @@ use std::time::Duration;
 
 const NAME: &str = "FindR";
 
-/// Changed contents, created, deleted, renamed, other date or attributes, hard links.
-const REASONS: u32 = 0x1 | 0x2 | 0x4 | 0x100 | 0x200 | 0x1000 | 0x2000 | 0x8000 | 0x1_0000;
+/// Changed contents, created, deleted, renamed, other date or attributes, hard links, made a link to elsewhere.
+const REASONS: u32 = 0x1 | 0x2 | 0x4 | 0x100 | 0x200 | 0x1000 | 0x2000 | 0x8000 | 0x1_0000 | 0x10_0000;
 
 /// Those of them that add or take away a name.
 const NAMES: u32 = 0x100 | 0x200 | 0x1000 | 0x2000 | 0x1_0000;

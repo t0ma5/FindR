@@ -23,6 +23,8 @@ const LARGEST: usize = 64 << 20;
 pub struct State {
     pub rec: u32,
     pub dir: bool,
+    /// See `ntfs::CLOSED`.
+    pub closed: bool,
     pub size: u64,
     pub mtime: u32,
     /// Parent record and name.
@@ -122,7 +124,7 @@ pub fn get_piece(b: &[u8]) -> Option<Piece> {
 
 pub fn put_state(s: &State, b: &mut Vec<u8>) {
     b.extend_from_slice(&s.rec.to_le_bytes());
-    b.push(s.dir as u8);
+    b.push(s.dir as u8 | (s.closed as u8) << 1);
     b.extend_from_slice(&s.size.to_le_bytes());
     b.extend_from_slice(&s.mtime.to_le_bytes());
     b.extend_from_slice(&(s.names.len() as u16).to_le_bytes());
@@ -137,7 +139,9 @@ pub fn get_states(b: &[u8]) -> Option<Vec<State>> {
     let mut r = Reader(b);
     let mut out = Vec::new();
     while !r.0.is_empty() {
-        let mut s = State { rec: r.u32()?, dir: r.u8()? != 0, size: r.u64()?, mtime: r.u32()?, names: Vec::new() };
+        let (rec, flags) = (r.u32()?, r.u8()?);
+        let (dir, closed) = (flags & 1 != 0, flags & 2 != 0);
+        let mut s = State { rec, dir, closed, size: r.u64()?, mtime: r.u32()?, names: Vec::new() };
         for _ in 0..r.u16()? {
             let parent = r.u32()?;
             let len = r.u16()? as usize;
@@ -156,7 +160,8 @@ mod tests {
     fn frames_come_back_as_they_were() {
         let states = vec![
             State { rec: 9, ..Default::default() },
-            State { rec: 77, dir: true, size: 1 << 40, mtime: 5, names: vec![(5, "ä".into()), (6, b"b".to_vec())] },
+            State { rec: 10, closed: true, ..Default::default() },
+            State { rec: 77, dir: true, closed: true, size: 1 << 40, mtime: 5, names: vec![(5, "ä".into()), (6, b"b".to_vec())] },
         ];
         let mut b = Vec::new();
         states.iter().for_each(|s| put_state(s, &mut b));

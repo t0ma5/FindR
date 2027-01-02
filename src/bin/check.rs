@@ -3,13 +3,16 @@
 //!   check read           reads all drives and measures searching
 //!   check live FOLDER    makes, renames, moves and deletes 10,000 files in FOLDER, and compares the index that
 //!                        followed along with one that is read fresh afterwards
+//!   check copies WORDS   reads files to find copies among what the words find, for a minute at most
 //!   check text FILE...   text of documents, also of those in an archive
 //!   check names FILE...  names in archives
 //!   check meta FILE...   fields of music, photos and documents
 
 use findr_core::client::{follow, Event};
+use findr_core::copies::Copies;
 use findr_core::index::Index;
 use findr_core::read;
+use findr_core::reader::{self, Job};
 use findr_core::search::Query;
 use findr_core::store::{Sort, Store};
 use findr_core::sys;
@@ -71,7 +74,7 @@ fn read() {
     }
     s.find(&Query::parse("a"), Sort::Date);
     for text in ["a", "e", "re", "report", "c:", "config json", "cafe", "\"read me\"", "*.pdf", "*e*", "ext:jpg;png", "kind:picture",
-        "windows system", "!e txt", "users\\d", "zzzqqqxxx", "a b c d e", "read me", "read near:3 me", "config near:3 json", "e near:3 a"]
+        "empty:", "windows system", "!e txt", "users\\d", "zzzqqqxxx", "a b c d e", "read me", "read near:3 me", "config near:3 json", "e near:3 a"]
     {
         let q = Query::parse(text);
         let mut n = 0;
@@ -93,7 +96,69 @@ fn read() {
             name.0, name.1, date.0, date.1
         );
     }
+    for text in ["recipt", "sertificate", "holyday fotograf", "zzzqqqxxx"] {
+        let t = Instant::now();
+        let n = s.suggest(text, Sort::Date).len();
+        println!("{text:20} {n:>8} words that are like it {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+    }
+    for text in ["copies:", "copies: kind:picture"] {
+        let rows = s.find(&Query::parse(text), Sort::Date);
+        let t = Instant::now();
+        let c = Copies::new(&s, &rows);
+        println!("{text:20} {:>8} of {} files have a size that is there twice, {:.1} ms", c.total, rows.len(), t.elapsed().as_secs_f64() * 1e3);
+    }
     println!("process after searching {:.1} MB", sys::memory().0 as f64 / 1e6);
+}
+
+/// Goes through `copies:` on the real drives the way the window does. Tells only numbers, no names.
+fn copies(words: &str) {
+    let rx: Vec<_> = sys::ntfs_drives().iter().map(|d| start(d)).collect();
+    let mut s = Store::new();
+    for r in &rx {
+        let x = whole(r);
+        let d = x.drive.clone();
+        s.put(&d, vec![x]);
+    }
+    let rows = s.find(&Query::parse(&format!("copies: {words}")), Sort::Date);
+    let (to, from) = channel();
+    let exe = std::env::current_exe().unwrap().with_file_name("findr.exe");
+    let link = reader::start(exe, move |p| drop(to.send(p)));
+    let mut c = Copies::new(&s, &rows);
+    println!("{} files, {} could be copies", rows.len(), c.total);
+    let begin = Instant::now();
+    let (mut job, mut problems) = (0, 0);
+    while let Some((depth, ids)) = c.round() {
+        let t = Instant::now();
+        job += 1;
+        let files: Vec<String> = ids.iter().map(|id| String::from_utf8_lossy(&s.path(*id)).into_owned()).collect();
+        let (n, bytes) = (files.len(), ids.iter().map(|id| s.drives[id.drive()].size(id.slot())).sum::<u64>());
+        link.search(job, Job { prints: Some(depth), files, ..Default::default() });
+        loop {
+            let p = from.recv().unwrap();
+            for (k, print) in p.hits.iter().filter_map(|h| Some((h.file as usize, h.print.as_ref()?))) {
+                c.take(&s, k, print);
+            }
+            if p.over {
+                problems += p.problems.iter().sum::<u32>();
+                break;
+            }
+        }
+        println!("{depth:?} of {n} files, {:.0} MB in size, {:.1} s", bytes as f64 / 1e6, t.elapsed().as_secs_f64());
+        if begin.elapsed().as_secs() > 60 {
+            println!("that is enough, {} of {} files done", c.before + n, c.total);
+            c.stop();
+        }
+    }
+    let t = Instant::now();
+    let rows = c.rows(&s, Sort::Size, true);
+    let extra: u64 = rows.iter().filter(|r| r.1 > 1).map(|r| s.drives[r.0.drive()].size(r.0.slot())).sum();
+    println!(
+        "{} rows, {:.0} MB in copies, {problems} files not opened, {:.1} s, rows made in {:.1} ms",
+        rows.len(),
+        extra as f64 / 1e6,
+        begin.elapsed().as_secs_f64(),
+        t.elapsed().as_secs_f64() * 1e3
+    );
 }
 
 type List = BTreeMap<Vec<u8>, (u64, u32, bool)>;
@@ -291,8 +356,9 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     match (args.get(1).map(String::as_str), args.get(2)) {
         (Some("read"), _) => read(),
+        (Some("copies"), words) => copies(words.map_or("", String::as_str)),
         (Some("live"), Some(folder)) => live(folder),
         (Some(what @ ("text" | "names" | "meta")), Some(_)) => inside(what, &args[2..]),
-        _ => eprintln!("check read | check live FOLDER | check text, names or meta FILE..."),
+        _ => eprintln!("check read | check live FOLDER | check copies WORDS | check text, names or meta FILE..."),
     }
 }

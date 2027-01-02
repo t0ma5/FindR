@@ -27,6 +27,22 @@ words! {
     IN_ARCHIVES = "Inside archives", "En comprimidos";
     TEXT_INSIDE = "Text inside", "Texto que contiene";
     READING = "Reading your drives", "Leyendo tus unidades";
+    DID_YOU_MEAN = "Did you mean", "¿Quisiste decir";
+    COPIES_ALONE =
+        "copies: works only without a search inside files",
+        "copies: solo funciona sin buscar dentro de los archivos";
+}
+
+pub fn enter_takes(word: &str) -> String {
+    if spanish() {
+        return format!("Pulsa Enter para buscar «{word}»");
+    }
+    format!("Press Enter to search for \u{201C}{word}\u{201D}")
+}
+
+/// Stands in front of the path of a file that is there several times.
+pub fn copy_of(k: usize, all: usize) -> String {
+    format!("{} {} {} · ", number(k), pick("of", "de"), number(all))
 }
 
 /// Of the window, so that the words in the row below the search field don't meet.
@@ -182,7 +198,7 @@ pub mod filters {
         YEAR = "Last 365 days", "Últimos 365 días";
         SIZE = "Size", "Tamaño";
         ANY_SIZE = "Any size", "Cualquier tamaño";
-        EMPTY = "Empty files", "Archivos vacíos";
+        EMPTY = "Empty files and folders", "Archivos y carpetas vacíos";
         UNDER_1_MB = "Under 1 MB", "Menos de 1 MB";
         OVER_10_MB = "Over 10 MB", "Más de 10 MB";
         OVER_100_MB = "Over 100 MB", "Más de 100 MB";
@@ -191,6 +207,7 @@ pub mod filters {
         CAPITALS = "Capital letters", "Mayúsculas";
         ACCENTS = "Accents", "Acentos";
         NEAR = "Words close together", "Palabras cercanas";
+        COPIES = "Only files with copies", "Solo archivos con copias";
     }
 }
 

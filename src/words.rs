@@ -159,7 +159,7 @@ pub fn kind(name: &str) -> Option<&'static [&'static str]> {
 // ---- changing what is typed, for the menus ----
 
 /// How words match: written in front of everything they count for all words.
-pub const MATCH: [&str; 3] = ["case:", "accents:", "near:"];
+pub const MATCH: [&str; 4] = ["case:", "accents:", "near:", "copies:"];
 
 /// The words, where quotes hold some together.
 fn split(text: &str) -> Vec<&str> {
@@ -219,6 +219,19 @@ pub fn make_near(text: &str) -> String {
         out.push(w);
     }
     out.join(" ")
+}
+
+/// Where words for names stand that have at least so many letters, without the signs and numbers between them.
+pub fn of_letters(text: &str, least: usize) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    for w in split(text).into_iter().filter(|w| is_plain(w)) {
+        let at = w.as_ptr() as usize - text.as_ptr() as usize;
+        for run in w.split(|c: char| !c.is_alphabetic()).filter(|r| r.chars().count() >= least) {
+            let from = at + run.as_ptr() as usize - w.as_ptr() as usize;
+            out.push(from..from + run.len());
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -366,6 +379,9 @@ mod tests {
         assert_eq!(without("case: Anna", "case:"), "Anna");
         assert_eq!(make_near("cute \"fat cat\" ext:jpg dog run"), "cute near:6 \"fat cat\" ext:jpg dog near:6 run");
         assert!(can_be_near("a b") && !can_be_near("a size:0 b") && !can_be_near("a !b"));
+        let text = "!photo ext:jpeg \"old recipt\" scan-2026.jpeg trip\\holiday año|mes Ärzte";
+        let found: Vec<&str> = of_letters(text, 4).into_iter().map(|r| &text[r]).collect();
+        assert_eq!(found, ["recipt", "scan", "jpeg", "Ärzte"]);
         assert!(kind("Pictures").is_some() && kind("").is_none() && kind("music").is_some());
     }
 

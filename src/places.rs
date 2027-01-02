@@ -5,9 +5,9 @@
 
 use crate::client::Event;
 use crate::index::{is_name, is_one_of, Index};
-use crate::ntfs::{push_utf8, unix_seconds, RawName, RawVolume, DIR, LIVE, ROOT};
+use crate::ntfs::{push_utf8, unix_seconds, RawName, RawVolume, CLOSED, DIR, LIVE, ROOT};
 use crate::sys::{self, Watch};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
@@ -15,10 +15,12 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// One file or folder as its folder lists it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Entry {
     pub name: Vec<u8>,
     pub dir: bool,
+    /// See `ntfs::CLOSED`.
+    pub closed: bool,
     pub size: u64,
     pub mtime: u32,
 }
@@ -48,7 +50,7 @@ impl Tree {
     }
     fn add(&mut self, parent: u32, e: &Entry) -> u32 {
         let rec = self.0.flags.len() as u32;
-        self.0.flags.push(LIVE | if e.dir { DIR } else { 0 });
+        self.0.flags.push(LIVE | if e.dir { DIR } else { 0 } | if e.closed { CLOSED } else { 0 });
         self.0.size.push(e.size);
         self.0.mtime.push(e.mtime);
         self.name(rec, parent, &e.name);
@@ -68,30 +70,38 @@ pub fn split_root(path: &str) -> (&str, Vec<&str>) {
     (&path[..root], path[root..].split('\\').filter(|p| !p.is_empty()).collect())
 }
 
-fn list(dir: &str, exclude: &[String]) -> io::Result<Vec<(Entry, String, bool)>> {
+/// What a folder holds: the entry, its path, and whether to go into it. Also if something is left out, or can't be seen.
+fn list(dir: &str, exclude: &[String]) -> io::Result<(Vec<(Entry, String, bool)>, bool)> {
     let (names, paths): (Vec<String>, Vec<String>) =
         exclude.iter().map(|x| x.trim_end_matches('\\').to_lowercase()).partition(|x| is_name(x));
     let mut out = Vec::new();
+    let mut more = false;
     for e in std::fs::read_dir(sys::long(&format!("{dir}\\")))? {
-        let Ok(e) = e else { continue };
-        let Ok(m) = e.metadata() else { continue };
+        let Ok((e, m)) = e.and_then(|e| e.metadata().map(|m| (e, m))) else {
+            more = true;
+            continue;
+        };
         let name = e.file_name();
         let path = format!("{dir}\\{}", name.to_string_lossy());
         if !paths.is_empty() && paths.contains(&path.to_lowercase()) {
+            more = true;
             continue;
         }
         let mut bytes = Vec::new();
         push_utf8(name.encode_wide(), &mut bytes);
         let is_dir = m.file_attributes() & 0x10 != 0;
         if is_dir && is_one_of(&bytes, &names) {
+            more = true;
             continue;
         }
         let size = if is_dir { 0 } else { m.len() };
         // links to other folders are listed, but not followed
         let go_in = is_dir && !m.file_type().is_symlink();
-        out.push((Entry { name: bytes, dir: is_dir, size, mtime: unix_seconds(m.last_write_time()) }, path, go_in));
+        const REPARSE_POINT: u32 = 0x400;
+        let closed = m.file_attributes() & REPARSE_POINT != 0;
+        out.push((Entry { name: bytes, dir: is_dir, closed, size, mtime: unix_seconds(m.last_write_time()) }, path, go_in));
     }
-    Ok(out)
+    Ok((out, more))
 }
 
 /// Walks a folder with all it holds.
@@ -101,7 +111,7 @@ pub fn read_folder(path: &str, exclude: &[String], stop: &dyn Fn() -> bool) -> i
     let mut t = Tree::new();
     let mut at = ROOT;
     for name in above {
-        at = t.add(at, &Entry { name: name.into(), dir: true, size: 0, mtime: 0 });
+        at = t.add(at, &Entry { name: name.into(), dir: true, ..Default::default() });
     }
     let mut todo = vec![(at, path.to_string())];
     let mut first = true;
@@ -109,12 +119,15 @@ pub fn read_folder(path: &str, exclude: &[String], stop: &dyn Fn() -> bool) -> i
         if stop() {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let entries = match list(&dir, exclude) {
+        let (entries, more) = match list(&dir, exclude) {
             Ok(e) => e,
             Err(e) if first => return Err(e),
-            Err(_) => continue, // a folder we may not open
+            Err(_) => (Vec::new(), true), // a folder we may not open
         };
         first = false;
+        if more {
+            t.0.flags[rec as usize] |= CLOSED;
+        }
         for (e, path, go_in) in entries {
             let r = t.add(rec, &e);
             if go_in {
@@ -132,6 +145,8 @@ fn look_again(path: &str, changes: &[(u32, String)], exclude: &[String]) -> Vec<
     const ADDED: u32 = 1;
     const NEW_NAME: u32 = 5;
     let mut dirs: BTreeSet<(usize, String)> = BTreeSet::new();
+    // folders that hold more than is known here
+    let mut closed: HashSet<String> = HashSet::new();
     let depth = |p: &str| p.matches('\\').count();
     for (what, rel) in changes {
         let full = format!("{path}\\{rel}");
@@ -141,8 +156,17 @@ fn look_again(path: &str, changes: &[(u32, String)], exclude: &[String]) -> Vec<
         if matches!(*what, ADDED | NEW_NAME) {
             let mut todo = vec![full];
             while let Some(d) = todo.pop() {
-                let Ok(entries) = list(&d, exclude) else { continue };
+                let Ok((entries, more)) = list(&d, exclude) else {
+                    // a file, or a folder we may not open
+                    if std::fs::symlink_metadata(sys::long(&d)).is_ok_and(|m| m.is_dir()) {
+                        closed.insert(d);
+                    }
+                    continue;
+                };
                 todo.extend(entries.into_iter().filter(|e| e.2).map(|e| e.1));
+                if more {
+                    closed.insert(d.clone());
+                }
                 dirs.insert((depth(&d), d));
             }
         }
@@ -150,9 +174,10 @@ fn look_again(path: &str, changes: &[(u32, String)], exclude: &[String]) -> Vec<
     let mut out = Vec::new();
     for (_, d) in dirs {
         // not to be opened any more: then the folder above shows that it is gone
-        let Ok(entries) = list(&d, exclude) else { continue };
+        let Ok((entries, _)) = list(&d, exclude) else { continue };
         let below = split_root(&d).1.iter().map(|n| n.as_bytes().to_vec()).collect();
-        out.push((below, entries.into_iter().map(|e| e.0).collect()));
+        let entry = |(e, path, _): (Entry, String, bool)| Entry { closed: e.closed || closed.contains(&path), ..e };
+        out.push((below, entries.into_iter().map(entry).collect()));
     }
     out
 }
@@ -337,7 +362,7 @@ pub fn read_list(file: &str, text: &str) -> io::Result<Vec<Index>> {
                             r.given.insert(rec, r.tree.0.size[rec as usize]);
                             rec
                         }
-                        None => r.tree.add(at, &Entry { name: part.as_bytes().into(), dir: true, size: 0, mtime: 0 }),
+                        None => r.tree.add(at, &Entry { name: part.as_bytes().into(), dir: true, ..Default::default() }),
                     };
                     r.known.insert(so_far.clone(), rec);
                     rec
@@ -351,7 +376,7 @@ pub fn read_list(file: &str, text: &str) -> io::Result<Vec<Index>> {
             r.given.insert(rec, number(size));
             continue;
         }
-        let rec = r.tree.add(at, &Entry { name: last.as_bytes().into(), dir, size: number(size), mtime });
+        let rec = r.tree.add(at, &Entry { name: last.as_bytes().into(), dir, closed: false, size: number(size), mtime });
         if dir {
             r.known.insert(so_far, rec);
             r.given.insert(rec, number(size));
@@ -460,6 +485,8 @@ mod tests {
         std::fs::write(b("moved/three/new.bin"), vec![0; 5000]).unwrap();
         std::fs::write(b("moved/ä.txt"), "longer now").unwrap();
         std::fs::create_dir_all(b("fresh/deep/er")).unwrap();
+        std::fs::create_dir_all(b("fresh/nothing")).unwrap();
+        std::fs::write(b("fresh/nothing.txt"), "").unwrap();
         std::fs::write(b("fresh/deep/er/f.txt"), "f").unwrap();
         std::fs::remove_dir(b("one")).unwrap();
         std::thread::sleep(Duration::from_millis(300));
@@ -476,6 +503,17 @@ mod tests {
         x.add_up(&mut touched);
         let fresh = read_folder(&path, &exclude, &never).unwrap();
         assert_eq!(paths(&x), paths(&fresh));
+        // "fresh/deep/er" has a file, "moved/three" too; nothing else is a folder without anything in it
+        let bare = |x: &Index| {
+            let h = x.holders();
+            let mut v: Vec<_> =
+                (0..x.len()).filter(|&i| x.visible.has(i) && x.is_bare(i, &h)).map(|i| x.path(i)).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(bare(&x), bare(&fresh));
+        let ends: Vec<_> = ["fresh\\nothing", "fresh\\nothing.txt"].map(|e| format!("{path}\\{e}").into_bytes()).into();
+        assert_eq!(bare(&x), ends);
         let sizes = |x: &Index| {
             let mut v: Vec<_> = (0..x.len()).filter(|&i| x.visible.has(i)).map(|i| (x.path(i), x.size(i))).collect();
             v.sort();

@@ -4,7 +4,7 @@
 //! folder touches only the folder itself. A renamed file gets a new slot and the old one is marked dead; `compact`
 //! clears them away. All slots of one file lie next to each other.
 
-use crate::ntfs::{RawVolume, DIR, LIVE, NONE, ROOT};
+use crate::ntfs::{RawVolume, CLOSED, DIR, LIVE, NONE, ROOT};
 use crate::places::Entry;
 use crate::sys;
 use crate::wire::State;
@@ -123,6 +123,10 @@ pub struct Index {
     whole: bool,
     /// Records of folders the user doesn't want, and the folders in them.
     excluded: Bits,
+    /// Records of files and folders that hold something which is not known here: links, folders that can't be read,
+    /// and those with something left out in them. Once in it, a record stays until the file is gone: better to miss an
+    /// empty folder than to call one empty that isn't.
+    closed: Bits,
     /// The ones among them that the user named.
     named: Vec<u32>,
     /// Their paths below the drive, in small letters. A folder that is made again gets another record number, and is
@@ -236,6 +240,7 @@ impl Index {
             gone_dirs: Vec::new(),
             whole: true,
             excluded: Bits::default(),
+            closed: Bits::default(),
             named: Vec::new(),
             paths: Vec::new(),
             skip: Vec::new(),
@@ -258,6 +263,8 @@ impl Index {
 
         let mut excluded = Bits::default();
         let mut named = Vec::new();
+        let mut closed = Bits::default();
+        raw.flags.iter().enumerate().filter(|f| f.1 & CLOSED != 0).for_each(|(r, _)| closed.add(r));
         let here: Vec<_> = exclude
             .iter()
             .filter_map(|p| p.trim_end_matches('\\').split_once('\\'))
@@ -302,6 +309,7 @@ impl Index {
                     way.push(p as usize);
                 }
             }
+            dirs.iter().filter(|n| excluded.has(n.rec as usize)).for_each(|n| closed.add(n.parent as usize));
         }
 
         let mut order: Vec<u32> = (0..raw.names.len() as u32)
@@ -314,6 +322,7 @@ impl Index {
         let bytes = order.iter().map(|&i| raw.names[i as usize].len as usize + 1).sum();
         let mut x = Index::empty(drive, records, order.len(), bytes);
         x.excluded = excluded;
+        x.closed = closed;
         x.named = named;
         x.paths = paths;
         x.skip = skip;
@@ -433,6 +442,13 @@ impl Index {
         let was_excluded = self.excluded.has(rec as usize);
         let out = |p: u32, n: &[u8]| s.dir && (is_one_of(n, &self.skip) || self.is_left_out(p, n));
         let keep: Vec<_> = s.names.iter().filter(|(p, n)| !self.excluded.has(*p as usize) && !out(*p, n)).collect();
+        let hides = if keep.len() < s.names.len() { s.names.iter().filter(|(p, n)| out(*p, n)).map(|n| n.0).collect() } else { Vec::new() };
+        hides.into_iter().for_each(|p: u32| self.closed.add(p as usize));
+        if s.closed {
+            self.closed.add(rec as usize);
+        } else if s.names.is_empty() {
+            self.closed.remove(rec as usize);
+        }
         if s.names.is_empty() || !s.dir {
             self.excluded.remove(rec as usize);
         } else if keep.is_empty() {
@@ -561,7 +577,7 @@ impl Index {
                 None => self.new_record(),
             };
             let names = vec![(at, e.name.clone())];
-            self.apply(&State { rec, dir: e.dir, size: e.size, mtime: e.mtime, names }, touched);
+            self.apply(&State { rec, dir: e.dir, closed: e.closed, size: e.size, mtime: e.mtime, names }, touched);
         }
         self.forget(old.into_values().map(|o: (u32, bool)| o.0).collect(), touched);
     }
@@ -817,6 +833,7 @@ impl Index {
             x.append(self.rec[i], self.parent[i], self.names.get(i), self.dirs.has(i), self.size(i), self.mtime[i], &mut tmp);
         }
         x.excluded = std::mem::take(&mut self.excluded);
+        x.closed = std::mem::take(&mut self.closed);
         x.named = std::mem::take(&mut self.named);
         x.paths = std::mem::take(&mut self.paths);
         x.skip = std::mem::take(&mut self.skip);
@@ -844,6 +861,25 @@ impl Index {
     }
     pub fn dir_bits(&self) -> &Bits {
         &self.dirs
+    }
+
+    /// Records of the folders that hold something, also something that can't be reached.
+    pub fn holders(&self) -> Bits {
+        let mut b = Bits::new(self.by_rec.len());
+        for (i, &p) in self.parent.iter().enumerate() {
+            if p != self.rec[i] && !self.dead.has(i) {
+                b.add(p as usize);
+            }
+        }
+        b
+    }
+
+    /// A file of no bytes, or a folder with nothing in it. `holders`: see there. Never something from a file list: what
+    /// the list doesn't say is not known.
+    pub fn is_bare(&self, i: usize, holders: &Bits) -> bool {
+        let rec = self.rec[i];
+        let nothing = if self.dirs.has(i) { !holders.has(rec as usize) } else { self.size[i] == 0 };
+        nothing && rec != ROOT && !self.offline && !self.closed.has(rec as usize)
     }
 
     pub fn size(&self, i: usize) -> u64 {
@@ -909,7 +945,10 @@ impl Index {
                 .into_iter()
                 .map(v)
                 .sum::<usize>()
-            + [&self.dirs, &self.dead, &self.visible, &self.reached, &self.excluded].into_iter().map(b).sum::<usize>()
+            + [&self.dirs, &self.dead, &self.visible, &self.reached, &self.excluded, &self.closed]
+                .into_iter()
+                .map(b)
+                .sum::<usize>()
     }
 }
 
@@ -1023,7 +1062,7 @@ mod tests {
 
     fn state(rec: u32, dir: bool, names: &[(u32, &str)]) -> State {
         let names = names.iter().map(|(p, n)| (*p, n.as_bytes().to_vec())).collect();
-        State { rec, dir, size: 1, mtime: 2, names }
+        State { rec, dir, closed: false, size: 1, mtime: 2, names }
     }
 
     #[test]
@@ -1154,7 +1193,7 @@ mod tests {
 
     #[test]
     fn places_forget_whole_trees_and_use_their_numbers_again() {
-        let e = |name: &str, dir: bool| Entry { name: name.as_bytes().to_vec(), dir, size: 1, mtime: 1 };
+        let e = |name: &str, dir: bool| Entry { name: name.as_bytes().to_vec(), dir, closed: false, size: 1, mtime: 1 };
         let below = |p: &[&str]| p.iter().map(|n: &&str| n.as_bytes().to_vec()).collect::<Vec<_>>();
         let mut x = Index::build(fake::volume(&[it(30, 5, "seed", false)]), "E:", &[]);
         let mut t = Vec::new();
@@ -1207,7 +1246,7 @@ mod tests {
         let mut t = Vec::new();
         assert!(!x.sums_are_old());
         x.apply(&State { rec: 31, ..Default::default() }, &mut t);
-        x.apply(&State { rec: 32, size: 6_000_000_000, mtime: 1, names: vec![(50, b"big".to_vec())], dir: false }, &mut t);
+        x.apply(&State { rec: 32, size: 6_000_000_000, mtime: 1, names: vec![(50, b"big".to_vec())], dir: false, closed: false }, &mut t);
         // files that come and go take the folders above along: C: and Z, each told twice
         assert!(!x.sums_are_old());
         assert_eq!(sizes(&x), [30 + 6_000_000, 30, 30, 30, 30 + 6_000_000, 0]);
@@ -1418,7 +1457,7 @@ mod tests {
                     _ => r.below(1 << 20) as u64,
                 };
                 let names = vec![(parent, name.clone().into_bytes())];
-                x.apply(&State { rec, dir: is_dir, size, mtime: fake::date(rec), names }, &mut touched);
+                x.apply(&State { rec, dir: is_dir, closed: false, size, mtime: fake::date(rec), names }, &mut touched);
                 truth.insert(rec, (parent, name, is_dir, size));
             }
             anew += settle(&mut x, &mut touched) as usize;

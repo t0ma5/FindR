@@ -4,6 +4,7 @@
 //! Everything here runs on one thread. Windows can call `window_proc` again from inside almost any call, so the
 //! cells of `App` are never kept borrowed while one is made.
 
+mod copies;
 mod ffi;
 mod files;
 mod first;
@@ -13,6 +14,7 @@ mod page;
 mod pick;
 mod shell;
 mod text;
+mod typo;
 
 use ffi::*;
 use findr_core::client::{Event, Place, Stop};
@@ -55,6 +57,7 @@ const TIMER_NOTE: usize = 2;
 const TIMER_DRIVES: usize = 7;
 const TIMER_INSIDE: usize = 8;
 const TIMER_PICK: usize = 9;
+const TIMER_TYPO: usize = 10;
 
 // heights and widths for 96 dpi
 const TOP: i32 = 60;
@@ -62,6 +65,8 @@ const HEAD: i32 = 32;
 const TOGGLES: i32 = 36;
 const FIELD: i32 = 44;
 const ROW: i32 = 36;
+/// What a row is higher by when it also shows the text around what was found.
+const AROUND: i32 = 20;
 const STATUS: i32 = 32;
 const SIDE: i32 = 20;
 const EDGE: i32 = 5;
@@ -126,6 +131,8 @@ struct App {
     rename_proc: Cell<Option<Proc>>,
     held: Cell<bool>,
     inside: Inside,
+    same: copies::Same,
+    typo: typo::Typo,
     opened: first::Opened,
     /// A column was clicked since the window opened.
     sorted: Cell<bool>,
@@ -193,6 +200,8 @@ thread_local! {
         rename_proc: Cell::new(None),
         held: Cell::new(false),
         inside: Inside::new(),
+        same: Default::default(),
+        typo: Default::default(),
         filters: Cell::default(),
         pick: RefCell::default(),
         pick_field: Cell::new(null_mut()),
@@ -465,7 +474,7 @@ impl App {
             );
             // a short list is only as high as its rows: Windows draws a line beside the empty part
             let room = (r.bottom - self.dp(STATUS) - 1 - top).max(0);
-            let rows = self.rows.borrow().len() as i64 * self.dp(ROW) as i64;
+            let rows = self.rows.borrow().len() as i64 * self.row_height() as i64;
             let high = rows.min(room as i64) as i32;
             SetWindowPos(self.list.get(), null_mut(), self.dp(EDGE), top, width, high, NO_ZORDER_NO_ACTIVATE);
             let page = self.page.get();
@@ -548,7 +557,10 @@ impl App {
 
     /// `again`: the selection and the place in the list stay.
     fn show_rows(&self, q: Query, mut rows: Vec<Id>, again: bool) {
-        self.opened_first(&mut rows);
+        self.opened_first(&q, &mut rows);
+        if !again || !rows.is_empty() {
+            self.expect_typo(rows.is_empty() && !q.is_empty() && !self.inside.on(&q));
+        }
         let kept = if again { self.selected() } else { Vec::new() };
         let n = rows.len();
         *self.query.borrow_mut() = q;
@@ -692,7 +704,47 @@ impl App {
         let natural = matches!(s, Sort::Size | Sort::Date);
         self.sorted.set(true);
         self.sort.set((s, if s == old { !turned } else { natural }));
+        // copies are not compared all over again only to stand in another order
+        if self.query.borrow().copies && self.show_copies() {
+            unsafe { InvalidateRect(self.window.get(), null(), 0) };
+            return;
+        }
         self.search(false);
+    }
+
+    /// The list still looks as it did when the search began: the first row is chosen, or there is none.
+    fn nobody_moved(&self) -> bool {
+        let list = self.list.get();
+        let (count, chosen, top) = unsafe {
+            (SendMessageW(list, 0x1032, 0, 0), SendMessageW(list, 0x100C, usize::MAX, 2), SendMessageW(list, 0x1027, 0, 0))
+        };
+        self.rows.borrow().is_empty() || count == 1 && chosen == 0 && top == 0
+    }
+
+    fn row_height(&self) -> i32 {
+        self.dp(ROW) + if self.inside.tall.get() { self.dp(AROUND) } else { 0 }
+    }
+
+    /// Makes the list ask again how high a row is. It does that when its size changes, or when it is told so.
+    fn measure_rows(&self) {
+        #[repr(C)]
+        struct WindowPlace {
+            hwnd: H,
+            after: H,
+            place: [i32; 4],
+            flags: u32,
+        }
+        let list = self.list.get();
+        let mut r = Rect::default();
+        unsafe { GetWindowRect(list, &mut r) };
+        const SAME_PLACE_AND_ORDER: u32 = 2 | 4 | 0x10 | 0x200;
+        let p = WindowPlace {
+            hwnd: list,
+            after: null_mut(),
+            place: [0, 0, r.right - r.left, r.bottom - r.top],
+            flags: SAME_PLACE_AND_ORDER,
+        };
+        unsafe { SendMessageW(list, 0x47, 0, &p as *const WindowPlace as isize) };
     }
 
     // ---- what comes from the drives ----
@@ -884,6 +936,7 @@ impl App {
             // the rows are found again when the window opens
             *self.rows.borrow_mut() = Vec::new();
             SendMessageW(self.list.get(), 0x102F, 0, 0);
+            self.expect_typo(false);
             self.reset_inside();
         }
     }
@@ -1391,6 +1444,7 @@ impl App {
     fn paint_empty(&self, pen: &Pen, f: &Fonts, r: Rect) {
         let dp = |n| self.dp(n);
         let middle = (self.head() + dp(HEAD) + r.bottom - dp(STATUS)) / 2;
+        self.paint_suggestions(pen, f, r, middle + dp(16));
         let center = |s: &str, font: H, color: u32, y: i32| {
             let s = utf16(s);
             unsafe { SelectObject(pen.dc, font) };
@@ -1447,6 +1501,13 @@ impl App {
             self.fill(dc, r.left, r.top, r.left + self.dp(2), line, 1);
         }
         unsafe { SetBkMode(dc, 1) };
+        if self.inside.tall.get() {
+            let c = self.columns(self.list_width());
+            let (left, right) = (r.left + c[0].0, r.left + c[3].1);
+            self.paint_around(&Pen { dc }, &f, id, left, right - left, line - self.dp(AROUND + 7), line - self.dp(7));
+        }
+        // the rest stands where it always does
+        let line = r.top + self.dp(ROW) - 1;
 
         let About { name, folder, dir, size, mtime: date, offline } = self.about(id);
 
@@ -1470,6 +1531,10 @@ impl App {
         }
         if self.is_opened(d.item as usize) {
             p.insert(0, (utf16(text::OPENED()), f.note, FORE));
+        }
+        let copy = self.copy_number(id);
+        if !copy.is_empty() {
+            p.insert(0, (utf16(&copy), f.note, FORE));
         }
         pen.runs(&p, at(1).left, at(1).right - at(1).left, r.top, line);
         if !dir || !id.is_in_archive() {
@@ -1513,6 +1578,7 @@ impl App {
         match key {
             0x1B => self.hide(),
             0x0D if ctrl => self.show_in_folder(),
+            0x0D if self.rows.borrow().is_empty() && self.take_suggestion(0) => {}
             0x0D => self.open(),
             0x43 if ctrl && shift => self.copy(false),
             0x43 if ctrl && in_list => self.copy(true),
@@ -1761,6 +1827,8 @@ impl App {
             }
         } else if y < self.head() {
             return self.click_toggle(x, y);
+        } else if self.click_suggestion(x, y) {
+            return;
         } else if y < self.head() + self.dp(HEAD) {
             let x = x - self.dp(EDGE);
             let hit = self.columns(self.list_width()).iter().position(|c| x >= c.0 && x < c.1);
@@ -1790,7 +1858,7 @@ impl App {
                     GetClientRect(d.head.hwnd, &mut r);
                     SendMessageW(d.head.hwnd, 0x1004, 0, 0) - SendMessageW(d.head.hwnd, 0x1027, 0, 0)
                 };
-                let each = if d.head.hwnd == self.list.get() { self.dp(ROW) as u32 } else { self.line_height() };
+                let each = if d.head.hwnd == self.list.get() { self.row_height() as u32 } else { self.line_height() };
                 let end = (rows as i32).saturating_mul(each as i32);
                 if end < r.bottom {
                     self.fill(d.dc, r.right - self.dp(2), end, r.right, r.bottom, 0);
@@ -1843,11 +1911,15 @@ impl App {
                         // also for what lies in an archive
                         let a = self.about(id);
                         let before = if self.is_opened(d.item.item as usize) { text::OPENED() } else { "" };
-                        let mut t = format!("{}, {before}{}", a.name, a.folder);
+                        let mut t = format!("{}, {before}{}{}", a.name, self.copy_number(id), a.folder);
                         if !a.dir || !id.is_in_archive() {
                             t += &format!(", {}", text::size(a.size));
                         }
                         t += &format!(", {}", text::date(a.mtime, text::now()));
+                        let around = self.inside.around(id);
+                        if !around.is_empty() {
+                            t += &format!(", {around}");
+                        }
                         let mut t = utf16(&t);
                         t.truncate(d.item.text_max as usize - 1);
                         t.push(0);
@@ -1927,7 +1999,7 @@ impl App {
                 0x2B => self.paint_row(&*(l as *const DrawItem)),
                 0x2C if (*(l as *const MeasureItem)).kind == OF_A_MENU => self.measure_entry(&mut *(l as *mut MeasureItem)),
                 0x2C if (*(l as *const MeasureItem)).id == 3 => (*(l as *mut MeasureItem)).height = self.line_height(),
-                0x2C => (*(l as *mut MeasureItem)).height = self.dp(ROW) as u32,
+                0x2C => (*(l as *mut MeasureItem)).height = self.row_height() as u32,
                 // a menu of ours has opened, `l` is its window: square corners and a thin line like the rest
                 0x121 if w == 2 => square(l as H),
                 0x4E if (*(l as *const Notify)).code == -12 => return self.line_beside(l),
@@ -1952,6 +2024,10 @@ impl App {
                     SetTimer(h, TIMER_PICK, 150, null());
                 }
                 0x113 if w == TIMER_PICK => self.show_pick(),
+                0x113 if w == TIMER_TYPO => {
+                    KillTimer(h, TIMER_TYPO);
+                    self.look_for_typo();
+                }
                 WM_LISTED => self.take_listed(),
                 0x113 if matches!(w, TIMER_REFRESH | TIMER_DRIVES) && self.busy() => {}
                 0x113 if w == TIMER_DRIVES => {

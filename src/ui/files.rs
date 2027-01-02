@@ -103,7 +103,7 @@ impl App {
                 left - pad,
                 r.top + self.dp(4),
                 right - left + 2 * pad,
-                r.bottom - r.top - self.dp(8),
+                self.dp(ROW) - self.dp(8),
                 list,
                 4 as H,
                 GetModuleHandleW(null()),

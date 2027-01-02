@@ -3,6 +3,7 @@
 //!
 //! Both ways: length (u32), kind (u8), body. Numbers are little-endian, texts are UTF-8 with their length before them.
 
+use crate::copies::Depth;
 use crate::read::{self, Why};
 use crate::search::{Item, Query, TextSearch};
 use crate::sys;
@@ -16,12 +17,18 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 // to the reader
-const JOB: u8 = 1; // job, what, main words, text words
+const JOB: u8 = 1; // job, what to do, main words, text words
 const FILES: u8 = 2; // job, then number and path of each
                      // from the reader
 const START: u8 = 3; // job, file
-const HIT: u8 = 4; // job, file, and for something in an archive: size, date, folder, name
+const HIT: u8 = 4; // job, file, the text around it, and for something in an archive: size, date, folder, name
 const DONE: u8 = 5; // job, file, problem
+const PRINT: u8 = 6; // job, file, size, drive, number, fingerprint
+
+// what to do with the files
+const LOOK_INSIDE: u8 = 0;
+const PRINT_START: u8 = 1;
+const PRINT_WHOLE: u8 = 2;
 
 const LARGEST: usize = 64 << 20;
 const MOST_HITS: usize = 100_000;
@@ -33,6 +40,8 @@ pub struct Job {
     pub main: String,
     /// What is typed into "Text inside". Empty: only names and metadata.
     pub text: String,
+    /// Not to look for anything in the files, but to make their fingerprints.
+    pub prints: Option<Depth>,
     pub files: Vec<String>,
 }
 
@@ -75,6 +84,10 @@ pub struct Hit {
     pub file: u32,
     /// Something in an archive.
     pub entry: Option<Entry>,
+    /// The text around what was found in it. Empty when no text was looked for.
+    pub around: String,
+    /// When these were asked for.
+    pub print: Option<read::Print>,
 }
 
 #[derive(Debug, Default)]
@@ -142,6 +155,7 @@ impl Cut<'_> {
 
 struct Now {
     id: u32,
+    what: u8,
     main: Query,
     text: Query,
     in_text: bool,
@@ -163,6 +177,8 @@ struct Shared {
     /// What archives hold, so that the next key press doesn't read them again. By path, with date and size.
     archives: Mutex<HashMap<String, (u64, u64, Names)>>,
     metas: Mutex<HashMap<String, (u64, u64, Arc<read::Meta>)>>,
+    /// Of whole files only: their beginnings are read quickly.
+    prints: Mutex<HashMap<String, (u64, u64, read::Print)>>,
 }
 
 const MOST_KEPT: usize = 20_000;
@@ -208,6 +224,7 @@ pub fn serve() {
         let Some(id) = c.number() else { break };
         let mut w = shared.work.lock().unwrap();
         if kind == JOB {
+            let Some(what) = c.bytes(1).map(|b| b[0]) else { break };
             let (Some(main), Some(text)) = (c.text(), c.text()) else { break };
             shared.job.store(id, Ordering::Relaxed);
             w.files.clear();
@@ -216,7 +233,7 @@ pub fn serve() {
             let mut main = Query::parse(&main);
             // as in the window: with a text to look for, the other words say where
             main.anywhere |= in_text;
-            w.now = Some(Arc::new(Now { id, main, text: words, in_text }));
+            w.now = Some(Arc::new(Now { id, what, main, text: words, in_text }));
         } else if kind == FILES && shared.job.load(Ordering::Relaxed) == id {
             while let (Some(n), Some(path)) = (c.number(), c.text()) {
                 w.files.push_back((n, path));
@@ -232,8 +249,9 @@ fn look(s: &Shared, now: &Now, file: u32, path: &str) {
     put(&mut head, now.id);
     put(&mut head, file);
     say(START, &head);
-    let hit = |e: Option<&read::Entry>| {
+    let hit = |e: Option<&read::Entry>, around: &str| {
         let mut b = head.clone();
+        put_text(&mut b, around);
         if let Some(e) = e {
             b.extend_from_slice(&e.size.to_le_bytes());
             put(&mut b, e.mtime);
@@ -269,12 +287,44 @@ fn look(s: &Shared, now: &Now, file: u32, path: &str) {
         now.main.fits(&Item::new(&format!("{path}\\{}", e.name), e.dir, e.size, e.mtime))
             && (all || now.main.touches(&Item::new(&e.name, e.dir, e.size, e.mtime)))
     };
-    if read::is_archive(path) && now.in_text {
+    if now.what != LOOK_INSIDE {
+        let whole = now.what == PRINT_WHOLE;
+        let (date, size) = stamp(path);
+        let kept = s.prints.lock().unwrap().get(path).filter(|k| (k.0, k.1) == (date, size)).map(|k| k.2.clone());
+        let print = match kept.filter(|_| whole) {
+            Some(p) => Ok(Some(p)),
+            None => read::print(path, whole, &|| {
+                alive();
+                !stopped()
+            }),
+        };
+        match print {
+            Ok(Some(p)) => {
+                let mut b = head.clone();
+                b.extend_from_slice(&p.size.to_le_bytes());
+                put(&mut b, p.file.0);
+                b.extend_from_slice(&p.file.1.to_le_bytes());
+                b.extend_from_slice(&p.digest);
+                say(PRINT, &b);
+                // not when it was written to while it was read
+                if whole && stamp(path) == (date, size) {
+                    let mut all = s.prints.lock().unwrap();
+                    if all.len() > MOST_KEPT {
+                        all.clear();
+                    }
+                    all.insert(path.to_string(), (date, size, p));
+                }
+            }
+            Ok(None) => {}
+            // no matter why: nothing else is known of any kind of file here
+            Err(_) => problem = Problem::NotOpened,
+        }
+    } else if read::is_archive(path) && now.in_text {
         let mut open: Option<(read::Entry, TextSearch, bool)> = None;
         let close = |o: Option<(read::Entry, TextSearch, bool)>| {
-            if let Some((e, t, yes)) = o {
+            if let Some((e, mut t, yes)) = o {
                 if yes || t.end() {
-                    hit(Some(&e));
+                    hit(Some(&e), &t.shown());
                 }
             }
         };
@@ -334,10 +384,11 @@ fn look(s: &Shared, now: &Now, file: u32, path: &str) {
                 break;
             }
             if wanted(e, false) {
-                hit(Some(e));
+                hit(Some(e), "");
             }
         }
     } else {
+        let mut around = String::new();
         let mut yes = true;
         if !now.main.meta.is_empty() {
             let (date, size) = stamp(path);
@@ -369,9 +420,10 @@ fn look(s: &Shared, now: &Now, file: u32, path: &str) {
             });
             let whole = told(r);
             yes = sure || whole && t.end();
+            around = t.shown();
         }
         if yes && !stopped() {
-            hit(None);
+            hit(None, &around);
         }
     }
     read::while_reading(None);
@@ -534,6 +586,11 @@ impl Manager {
         n.heard = Instant::now();
         let mut b = Vec::new();
         put(&mut b, n.id);
+        b.push(match n.job.prints {
+            None => LOOK_INSIDE,
+            Some(Depth::Start) => PRINT_START,
+            Some(Depth::Whole) => PRINT_WHOLE,
+        });
         put_text(&mut b, &n.job.main);
         put_text(&mut b, &n.job.text);
         c.input.write_all(&frame(JOB, &b))?;
@@ -597,19 +654,30 @@ impl Manager {
                 n.begun.insert(file);
             }
             HIT => {
+                let Some(around) = c.text() else { return };
                 let entry = (|| {
                     let size = u64::from_le_bytes(c.bytes(8)?.try_into().ok()?);
                     let mtime = c.number()?;
                     let dir = c.bytes(1)?[0] != 0;
                     Some(Entry { name: c.text()?, size, mtime, dir })
                 })();
-                n.new.hits.push(Hit { file, entry });
+                n.new.hits.push(Hit { file, entry, around, print: None });
                 n.hits += 1;
                 if n.hits >= MOST_HITS {
                     n.new.over = true;
                     n.new.full = true;
                     self.child = None;
                 }
+            }
+            PRINT => {
+                let print = (|| {
+                    let size = u64::from_le_bytes(c.bytes(8)?.try_into().ok()?);
+                    let drive = c.number()?;
+                    let number = u64::from_le_bytes(c.bytes(8)?.try_into().ok()?);
+                    Some(read::Print { size, file: (drive, number), digest: c.bytes(32)?.try_into().ok()? })
+                })();
+                // each file once, so there is no limit like the one for hits
+                n.new.hits.push(Hit { file, entry: None, around: String::new(), print });
             }
             DONE => {
                 n.failures = 0;

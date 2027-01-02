@@ -89,9 +89,10 @@ impl App {
     }
 
     /// Moves what was opened before to the top. Not after a click on a column: then the order is what the user wants.
-    pub fn opened_first(&self, rows: &mut Vec<Id>) {
+    pub fn opened_first(&self, q: &Query, rows: &mut Vec<Id>) {
         self.opened.shown.set(0);
-        if self.sorted.get() || !self.settings.borrow().remember || rows.is_empty() {
+        // copies stay next to each other
+        if q.copies || self.sorted.get() || !self.settings.borrow().remember || rows.is_empty() {
             return;
         }
         let places: Vec<Id> = {

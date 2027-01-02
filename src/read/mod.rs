@@ -546,6 +546,48 @@ fn inside(
     end
 }
 
+/// What makes a file the same as another one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Print {
+    /// SHA-256 of what was read of it.
+    pub digest: [u8; 32],
+    pub size: u64,
+    /// The drive and the number on it, for files with several names and folders that can be reached on several ways.
+    /// The number is 0 when it is not known.
+    pub file: (u32, u64),
+}
+
+/// So much is the beginning of a file.
+pub const START: u64 = 64 << 10;
+
+/// The fingerprint of a file, or of its beginning. `go` is asked between two parts. None when it says no.
+pub fn print(path: &str, whole: bool, go: &dyn Fn() -> bool) -> Result<Option<Print>, Why> {
+    let file = win::open(path)?;
+    let (size, number) = win::identity(&file)?;
+    let src = Source::File(&file);
+    let most = if whole { u64::MAX } else { START };
+    let mut buf = vec![0; (1 << 20).min(size.min(most).max(1) as usize)];
+    let mut sum = win::Sha256::new()?;
+    let mut at = 0;
+    while at < most {
+        if !go() {
+            return Ok(None);
+        }
+        let n = buf.len().min((most - at).min(1 << 20) as usize);
+        let n = src.read_at(at, &mut buf[..n])?;
+        if n == 0 {
+            break;
+        }
+        sum.add(&buf[..n])?;
+        at += n as u64;
+    }
+    // it grew or shrank meanwhile: the fingerprint belongs to no size
+    if at != size.min(most) {
+        return Err(Why::Broken);
+    }
+    Ok(Some(Print { digest: sum.end()?, size, file: number }))
+}
+
 /// Fields of music, photos, videos and documents.
 pub fn meta(path: &str) -> Result<Meta, Why> {
     let file = win::open(path)?;
