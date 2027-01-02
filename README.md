@@ -60,7 +60,7 @@ On 2 January 2027, on a laptop with a Snapdragon X and Windows 11, with the ARM6
 
 FindR is made for Windows 11, on ARM64 and x64. Windows 10 is not tested.
 
-1. Get the program from the [latest release](https://github.com/t0ma5/FindR/releases/latest): `findr-x64.exe` for most PCs, `findr-arm64.exe` for PCs with a Snapdragon or another ARM processor. Nothing there yet? The first release is being prepared, and until then you can [build it yourself](#building).
+1. Get the program from the [latest release](https://github.com/t0ma5/FindR/releases/latest): `findr-x64.exe` for most PCs, `findr-arm64.exe` for PCs with a Snapdragon or another ARM processor.
 2. Start it and choose "Install".
 
 Windows asks for admin rights once, [for a small service](#why-it-needs-a-service). FindR then starts with Windows and waits for Ctrl+Space. The program is not signed, so Windows may warn before it starts.
