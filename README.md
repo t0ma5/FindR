@@ -27,9 +27,11 @@ Both with their default settings, on the same laptop and the same two drives, wi
 | Index saved on the disk | **none** | 44 MB |
 | Program file | **1.6 MB** | 5.0 MB |
 | First start, until all names are there | **1.3 s** | 2.2 to 2.8 s |
-| Every later start | 1.3 s | **0.3 s** |
+| Every later start | 1.3 s \* | **0.3 s** \* |
 
-Why Everything starts faster the second time: it saves its index on the disk, loads it at the next start and only catches up on what has changed. FindR saves no index and reads all names from the drives again. That costs about a second when FindR starts, usually once after Windows does, and leaves [no list of your files behind](#privacy).
+\* **Why does Everything start faster?** It keeps an index file on the disk: a list of all your file names, 44 MB in this test. At the next start it loads that file and only looks up what has changed since.
+
+FindR keeps no such file, on purpose. It reads the names from the drives each time it starts, which takes about one second longer. You rarely notice, because FindR starts together with Windows and then waits in the background. In return, [no list of your files stays on the disk](#privacy).
 
 Time for a search. Both find the same, give or take one file that changed meanwhile:
 
