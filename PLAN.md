@@ -4,7 +4,7 @@ Press a shortcut, type, see matching files and folders at once. Dark, light on m
 The program file is `findr.exe`.
 
 Status (2027-01-02): milestones 0 and 1 are done. Milestones 2 to 5 are built and have to prove themselves in daily use.
-0.1.0 is released. Milestone 8 is built and comes with the next release. The portable version is put off.
+0.2.0 is released, with milestone 8. The portable version is put off.
 One part of milestone 3 is still open: testing with a screen reader.
 
 ## Why build it
@@ -299,7 +299,7 @@ program and run with full rights. Setup is the one for daily use.
    a slip of the mouse never moves a file. Left out on purpose: the full right-click menu of Windows, because it loads the
    code of other programs into FindR, and a saved index of document text. Settings can be exported and imported.
    Spanish beside English, chosen by the language of Windows and not by a setting. All words are in `src/ui/text.rs`.
-8. **After 0.1.0.** *Built, not released.* The notes for the release are in `docs/releases/v0.2.0.md`.
+8. **After 0.1.0.** *Done: 0.2.0 on 2027-01-03.* The notes for the release are in `docs/releases/v0.2.0.md`.
    - **Text around hits.** A second line in each row. The reader picks the place where most of the words stand within 120
      letters and sends up to 240 letters with the hit. They are kept in memory until the next search.
    - **`copies:`** Same size, then the same first 64 KB, then the same whole file, all by SHA-256 from Windows. The reader

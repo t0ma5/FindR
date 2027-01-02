@@ -7,17 +7,16 @@ FindR finds files and folders by name on Windows. Press a keyboard shortcut, typ
 ## What it does
 
 - **Fast.** New results appear with every key press, in less than 10 milliseconds for most searches over 1.2 million names.
-- **Small.** One program file of 1.6 MB. It uses about 90 MB of memory for 1.2 million names, and less when you leave out folders.
+- **Small.** One program file of 1.7 MB. It uses about 90 MB of memory for 1.2 million names, and less when you leave out folders.
 - **Forgiving.** `cafe` finds `Cafés`, and `cute cat` finds `cute-cat.jpg` and `cat_cute.png`.
 - **Always up to date.** New, renamed and deleted files show up at once.
 - **Shows what fills your drive.** Folders have a size, too: type `folder:` and click on "Size".
 - **Remembers.** Files you opened before come first.
 - **Looks inside files** when you ask for it: text in documents, names in archives, artists of songs, cameras of photos.
-- **Helps to tidy up.** It finds files that are there more than once, and empty files and folders. \*
-- **Forgives typos.** Nothing is called `recipt`? FindR asks if you meant `receipt`. \*
+- **Helps to tidy up.** It finds files that are there more than once, and empty files and folders.
+- **Forgives typos.** Nothing is called `recipt`? FindR asks if you meant `receipt`.
 - **Private.** Nothing is sent over the internet.
 
-\* New, and not in version 0.1.0 yet. It comes with the next release, like the text around what was found in a document. Who can't wait can [build it](#building).
 
 ![FindR searches inside documents: the words "rye sourdough" are found in Word, text, PDF and e-book files, and each file shows the sentence they are in](docs/pictures/inside.png)
 
@@ -118,7 +117,7 @@ Nobody has to remember these. The menus Type, Date, Size and Match, below the se
 | `copies:` | Files that are there more than once, see [below](#copies) |
 | `dm:today` `dm:week` `dm:2026-03` `dm:>2026-01-15` | By date modified. Also `yesterday`, `month` and `year`, for the last 30 and 365 days |
 | `cute near:3 cat` | Both words, at most 3 words apart |
-| `type:picture` | Also `document`, `music`, `video`, `archive` and `program`. In version 0.1.0 it is `kind:picture` |
+| `type:picture` | Also `document`, `music`, `video`, `archive` and `program`. In version 0.1.0 it was `kind:picture` |
 | `case:Anna` | Capital letters count. `case:` alone counts for all words |
 | `accents:café` | Accents count. `accents:` alone counts for all words |
 
@@ -240,7 +239,6 @@ The service reads only built-in NTFS drives. Other places can be added in the se
 
 Young. Not done yet: the full right-click menu of Windows, a portable version, and testing with a screen reader.
 
-Done, but not in version 0.1.0 yet: `copies:`, `empty:`, the help with typos, and the text around what was found in documents.
 
 The plan and all measurements are in [PLAN.md](PLAN.md).
 
